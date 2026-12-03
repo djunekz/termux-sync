@@ -10,6 +10,7 @@ Supports Local, Google Drive, and GitHub (private repo) storage.
 
 import os
 import re
+import math
 import sys
 import json
 import errno
@@ -55,7 +56,7 @@ except ImportError:
     )
     sys.exit(1)
 
-VERSION       = "1.3.9"
+VERSION       = "1.3.10"
 APP_NAME      = "termux-sync"
 CONFIG_DIR    = Path.home() / ".config" / APP_NAME
 CONFIG_FILE   = CONFIG_DIR / "config.json"
@@ -349,17 +350,57 @@ def fmt_elapsed(seconds: float) -> str:
     return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
 
 
-def _backup_date(b: dict) -> str:
-    return str(b.get("date", "—"))[:16].replace("T", " ")
+def _safe_meta(v, maxlen: int = 80, default: str = "—") -> str:
+    if not isinstance(v, str):
+        return default
+    s = "".join(c for c in v[:maxlen] if c.isprintable())
+    return escape(s) if s else default
+
+
+def _count(v) -> int:
+    return len(v) if isinstance(v, (list, dict)) else 0
+
+
+def _backup_date(b: dict, width: int = 16) -> str:
+    d = b.get("date")
+    if not isinstance(d, str):
+        return "—"
+    return _safe_meta(d.replace("T", " ")[:width], width)
 
 
 def _backup_label(b: dict) -> str:
     label = b.get("label", "") or ""
+    if not isinstance(label, str):
+        return ""
     return "" if label == b.get("name") else label
 
 
 def _backup_size(b: dict) -> int:
-    return sum(v.get("size", 0) for v in (b.get("files") or {}).values())
+    files = b.get("files")
+    if not isinstance(files, dict):
+        return 0
+    total = 0
+    for v in files.values():
+        size = v.get("size", 0) if isinstance(v, dict) else 0
+        if isinstance(size, bool) or not isinstance(size, (int, float)):
+            continue
+        if isinstance(size, float) and not math.isfinite(size):
+            continue
+        if size > 0:
+            total += int(min(size, 1 << 60))
+    return total
+
+
+def _manifest_shape_ok(m) -> bool:
+    if not isinstance(m, dict):
+        return False
+    files = m.get("files", {})
+    if not isinstance(files, dict):
+        return False
+    for info in files.values():
+        if not isinstance(info, dict) or not isinstance(info.get("archive", ""), str):
+            return False
+    return isinstance(m.get("packages", []), list)
 
 
 def print_backup_list(backups: list, title: str = "Available Backups"):
@@ -367,14 +408,14 @@ def print_backup_list(backups: list, title: str = "Available Backups"):
     if is_narrow():
         console.print(f"  [bold yellow]{title}[/bold yellow]\n")
         for i, b in enumerate(backups, 1):
-            console.print(f"  [bold cyan]{i:>2}[/bold cyan]  [bold white]{escape(str(b.get('name', '—')))}[/bold white]")
+            console.print(f"  [bold cyan]{i:>2}[/bold cyan]  [bold white]{_safe_meta(b.get('name'))}[/bold white]")
             bits = [f"[green]{_backup_date(b)}[/green]"]
             if b.get("packages"):
-                bits.append(f"[cyan]{len(b['packages'])} pkgs[/cyan]")
+                bits.append(f"[cyan]{_count(b['packages'])} pkgs[/cyan]")
             if _backup_size(b):
                 bits.append(f"[blue]{human_size(_backup_size(b))}[/blue]")
             if _backup_label(b):
-                bits.append(f"[yellow]{escape(_backup_label(b))}[/yellow]")
+                bits.append(f"[yellow]{_safe_meta(_backup_label(b))}[/yellow]")
             console.print("      " + " [dim]·[/dim] ".join(bits))
             console.print()
         return
@@ -395,18 +436,22 @@ def print_backup_list(backups: list, title: str = "Available Backups"):
     for i, b in enumerate(backups, 1):
         table.add_row(
             str(i),
-            escape(str(b.get("name", "—"))),
+            _safe_meta(b.get("name")),
             _backup_date(b),
-            str(len(b.get("packages", []))) if b.get("packages") else "—",
+            str(_count(b.get("packages"))) if b.get("packages") else "—",
             human_size(_backup_size(b)) if _backup_size(b) else "—",
-            escape(_backup_label(b)) or "—",
+            _safe_meta(_backup_label(b)),
         )
     console.print(table)
     console.print()
 
 
 def human_size(size_bytes: int) -> str:
-    size_bytes = int(size_bytes)
+    if isinstance(size_bytes, bool) or not isinstance(size_bytes, (int, float)):
+        return "—"
+    if isinstance(size_bytes, float) and not math.isfinite(size_bytes):
+        return "—"
+    size_bytes = int(min(max(size_bytes, 0), 1 << 80))
     for unit in ("B", "KB", "MB", "GB"):
         if size_bytes < 1024:
             return f"{size_bytes:.1f} {unit}"
@@ -1632,6 +1677,10 @@ def cmd_restore(cfg: dict, backup_name: str = ""):
         console.print("  [red]✗ Could not read manifest. Backup may be corrupted.[/red]")
         shutil.rmtree(tmp_dir, ignore_errors=True)
         return
+    if not _manifest_shape_ok(manifest):
+        console.print("  [red]✗ Manifest has an invalid structure. Backup may be corrupted or tampered with.[/red]")
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return
 
     console.print()
     console.print("  [bold]Step 2/4[/bold]  Verifying checksums…")
@@ -1663,9 +1712,9 @@ def cmd_restore(cfg: dict, backup_name: str = ""):
     console.print()
     console.print(Panel(
         f"[dim]Backup  [/dim] [white]{escape(backup_name)}[/white]\n"
-        f"[dim]Date    [/dim] [white]{escape(str(manifest.get('date', '—'))[:19].replace('T', ' '))}[/white]\n"
-        f"[dim]Packages[/dim] [white]{len(manifest.get('packages', []))}[/white]\n"
-        f"[dim]Archives[/dim] [white]{len(manifest.get('files', {}))}[/white]  "
+        f"[dim]Date    [/dim] [white]{_backup_date(manifest, 19)}[/white]\n"
+        f"[dim]Packages[/dim] [white]{_count(manifest.get('packages'))}[/white]\n"
+        f"[dim]Archives[/dim] [white]{_count(manifest.get('files'))}[/white]  "
         f"[dim]({human_size(_backup_size(manifest))})[/dim]",
         title="[bold yellow]Restore Preview[/bold yellow]",
         border_style="yellow",
@@ -1758,18 +1807,17 @@ def cmd_list(cfg: dict):
         tbl.add_column("Key",   style="dim cyan",  min_width=12)
         tbl.add_column("Value", style="bold white")
 
-        tbl.add_row("Name",        escape(str(b.get("name", "—"))))
-        tbl.add_row("Date",        escape(str(b.get("date", "—"))[:19].replace("T", " ")))
-        tbl.add_row("Label",       escape(_backup_label(b)) or "—")
-        tbl.add_row("Packages",    str(len(b.get("packages", []))))
-        tbl.add_row("Files",       str(len(b.get("files", {}))))
-        tbl.add_row("Version",     b.get("version", "—"))
-        tbl.add_row("Compression", b.get("compression", "—").upper() if b.get("compression") else "—")
+        compression = b.get("compression")
+        tbl.add_row("Name",        _safe_meta(b.get("name")))
+        tbl.add_row("Date",        _backup_date(b, 19))
+        tbl.add_row("Label",       _safe_meta(_backup_label(b)))
+        tbl.add_row("Packages",    str(_count(b.get("packages"))))
+        tbl.add_row("Files",       str(_count(b.get("files"))))
+        tbl.add_row("Version",     _safe_meta(b.get("version"), 20))
+        tbl.add_row("Compression", _safe_meta(compression.upper() if isinstance(compression, str) else None, 20))
 
-        files_info = b.get("files", {})
-        if files_info:
-            total_sz = sum(v.get("size", 0) for v in files_info.values())
-            tbl.add_row("Total size", human_size(total_sz))
+        if b.get("files"):
+            tbl.add_row("Total size", human_size(_backup_size(b)))
 
         console.print(tbl)
         console.print()
@@ -2142,7 +2190,7 @@ def cmd_logs(lines: int = 40):
     if not DEBUG:
         console.print("  [dim]Tip: add --debug to also show saved tracebacks.[/dim]\n")
     for line in log_lines:
-        safe = escape(line)
+        safe = _safe_meta(line, 1000, default="")
         if "[ERROR]" in line:
             console.print(f"  [red]{safe}[/red]")
         elif "[WARN" in line:

@@ -11,6 +11,14 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [1.3.10] - 2026-12-03
+
+### Fixed
+- **Manifest metadata is sanitized before it reaches the terminal.** Name, date, label, version and compression from a shared manifest now have control characters (ESC, C1, bidi overrides) removed and markup escaped in every list, preview and log view, so a crafted manifest can no longer set the terminal title or clipboard through OSC sequences.
+- **One malformed manifest no longer blocks `list`, `restore` and `delete`.** Wrongly typed fields (`compression: 5`, `version: {}`, `files.size: 1e999` or `10**400`, non-list `packages`) are tolerated when listing, sizes are validated before formatting, and restore refuses a manifest with an invalid structure instead of crashing.
+
+---
+
 ## [1.3.9] - 2026-11-21
 
 ### Fixed
