@@ -139,3 +139,77 @@ def test_human_output_unchanged_without_the_flag(monkeypatch, capsys, local_cfg)
     captured = capsys.readouterr()
     assert "BACKUP LIST" in captured.out
     assert '"event"' not in captured.out
+
+
+def test_list_without_backups_still_reports_a_result(json_mode, monkeypatch, capsys, local_cfg):
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: FakeStorage([]))
+
+    ts.cmd_list(local_cfg)
+
+    assert events(capsys) == [{"v": 1, "event": "result", "ok": True, "count": 0}]
+
+
+def test_logs_reports_a_missing_file(json_mode, monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(ts, "LOG_FILE", tmp_path / "absent.log")
+
+    ts.cmd_logs()
+
+    assert events(capsys) == [
+        {"v": 1, "event": "result", "ok": True, "count": 0, "missing": True},
+    ]
+
+
+def test_progress_stand_in_tracks_tasks(json_mode, capsys, monkeypatch):
+    monkeypatch.setattr(ts, "_EVENT_STAGE", {"id": "archive"})
+    progress = ts.make_progress()
+
+    with progress as active:
+        task = active.add_task("[cyan]Home directory", total=4)
+        active.advance(task)
+        active.update(task, completed=3, description="[green]half")
+        active.remove_task(task)
+
+    payloads = events(capsys)
+    assert [p["current"] for p in payloads] == [0, 1, 3]
+    assert payloads[0]["detail"] == "Home directory"
+    assert payloads[2]["detail"] == "half"
+    assert all(p["stage"] == "archive" for p in payloads)
+
+
+def test_main_emits_an_error_event(json_mode, monkeypatch, capsys):
+    def explode(cfg):
+        raise ts.UserError("storage is unreachable", hint="Check the path.", title="Storage error")
+
+    saved_flag, saved_console = ts.JSON_EVENTS, ts.console
+    monkeypatch.setattr(ts, "load_config", lambda: dict(ts.DEFAULT_CONFIG))
+    monkeypatch.setattr(ts, "cmd_list", explode)
+    try:
+        with pytest.raises(SystemExit) as exit_info:
+            ts.main(["list", "--json-events"])
+    finally:
+        ts.JSON_EVENTS, ts.console = saved_flag, saved_console
+
+    assert exit_info.value.code == 1
+    payload = events(capsys)[-1]
+    assert payload["event"] == "error"
+    assert "storage is unreachable" in payload["message"]
+    assert payload["hint"] == "Check the path."
+    assert payload["exit_code"] == 1
+
+
+def test_main_emits_cancelled_on_interrupt(json_mode, monkeypatch, capsys):
+    def interrupt(cfg):
+        raise KeyboardInterrupt
+
+    saved_flag, saved_console = ts.JSON_EVENTS, ts.console
+    monkeypatch.setattr(ts, "load_config", lambda: dict(ts.DEFAULT_CONFIG))
+    monkeypatch.setattr(ts, "cmd_list", interrupt)
+    try:
+        with pytest.raises(SystemExit) as exit_info:
+            ts.main(["list", "--json-events"])
+    finally:
+        ts.JSON_EVENTS, ts.console = saved_flag, saved_console
+
+    assert exit_info.value.code == 130
+    assert events(capsys)[-1] == {"v": 1, "event": "cancelled", "reason": "interrupted"}
+
