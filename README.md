@@ -164,6 +164,18 @@ termux-sync list
 
 Displays name, date, label, package count, compression, version, and total size for each backup.
 
+### Machine-readable output
+
+```bash
+termux-sync list --json-events
+termux-sync logs --json-events
+termux-sync backup --json-events
+```
+
+Writes one JSON object per line on stdout for other programs to consume; the
+human-readable output moves to stderr. See [docs/json-events.md](docs/json-events.md)
+for the protocol.
+
 ### Delete a backup
 
 ```bash

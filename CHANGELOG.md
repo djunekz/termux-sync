@@ -9,6 +9,17 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **`--json-events` for `list`, `logs` and `backup`.** stdout carries one JSON
+  object per line (`start`, `backup`, `stage`, `progress`, `log`, `result`,
+  `error`, `cancelled`, protocol `v: 1`) and the Rich output moves to stderr,
+  so another program can drive termux-sync without scraping the terminal.
+  Text that comes from storage or a log file has escape sequences and control
+  characters stripped, and credential-shaped strings are redacted before they
+  are emitted. The protocol is documented in `docs/json-events.md`. Other
+  commands reject the flag for now. Interactive commands are unaffected when
+  the flag is absent.
+
 ---
 
 ## [1.3.10] - 2026-12-03

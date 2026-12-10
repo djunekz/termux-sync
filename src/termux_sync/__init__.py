@@ -168,6 +168,102 @@ DEBUG      = bool(os.environ.get("TERMUX_SYNC_DEBUG"))
 ISSUES_URL = "https://github.com/djunekz/termux-sync/issues"
 
 
+# ───────────────────────── JSON events ─────────────────────────
+# In events mode stdout carries one JSON object per line and nothing else.
+# Human output keeps its Rich styling, moved to stderr so a reader can parse
+# stdout without filtering. The protocol is documented in docs/json-events.md.
+JSON_EVENTS      = False
+EVENT_PROTOCOL   = 1
+EVENT_COMMANDS   = ("list", "logs", "backup")
+
+_ESCAPE_SEQUENCE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"      # OSC … BEL / ST
+    r"|\x1b[P^_][^\x1b]*(?:\x1b\\)"           # DCS / PM / APC
+    r"|\x1b\[[0-9;?<>=]*[ -/]*[@-~]"          # CSI
+    r"|\x1b[@-Z\\-_]"                         # two byte escapes
+)
+_SECRET_SHAPES = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9-]{10,})"
+)
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_RICH_MARKUP   = re.compile(r"\[/?[A-Za-z][^\[\]]{0,60}\]")
+
+_EVENT_STAGE = {"id": ""}
+
+
+def clean_text(value, maxlen: int = 4000) -> str:
+    """Strip escapes, control characters and known secret shapes.
+
+    Everything that reaches an event comes from storage, a subprocess or a
+    log file, so it is untrusted: a manifest label must not be able to set a
+    terminal title or inject a newline into a one-line payload."""
+    text = _ESCAPE_SEQUENCE.sub("", str(value))
+    text = _CONTROL_CHARS.sub("", text)
+    text = _SECRET_SHAPES.sub("[redacted]", text)
+    return text[:maxlen]
+
+
+def emit(event: str, **fields):
+    """Write one JSON event to stdout. A no-op outside events mode."""
+    if not JSON_EVENTS:
+        return
+    payload = {"v": EVENT_PROTOCOL, "event": event}
+    payload.update(fields)
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def emit_stage(stage_id: str, label: str, state: str, index: int = 0, total: int = 0):
+    _EVENT_STAGE["id"] = stage_id
+    emit("stage", id=stage_id, label=clean_text(label, 120), state=state,
+         index=index, total=total)
+
+
+class _EventProgress:
+    """Progress stand-in for events mode: renders nothing, reports progress."""
+
+    def __init__(self):
+        self.tasks: dict = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def add_task(self, description: str = "", total=None, **kwargs):
+        task_id = len(self.tasks) + 1
+        self.tasks[task_id] = {"total": total, "completed": 0}
+        self._report(task_id, _RICH_MARKUP.sub("", str(description)))
+        return task_id
+
+    def update(self, task_id, **fields):
+        task = self.tasks.setdefault(task_id, {"total": None, "completed": 0})
+        if fields.get("total") is not None:
+            task["total"] = fields["total"]
+        if fields.get("completed") is not None:
+            task["completed"] = int(fields["completed"])
+        detail = fields.get("description")
+        self._report(task_id, _RICH_MARKUP.sub("", str(detail)) if detail else None)
+
+    def advance(self, task_id, advance=1):
+        task = self.tasks.setdefault(task_id, {"total": None, "completed": 0})
+        task["completed"] = int(task["completed"]) + int(advance)
+        self._report(task_id, None)
+
+    def remove_task(self, task_id):
+        self.tasks.pop(task_id, None)
+
+    def _report(self, task_id, detail):
+        task = self.tasks.get(task_id, {})
+        emit("progress",
+             stage=_EVENT_STAGE["id"] or "work",
+             current=int(task.get("completed") or 0),
+             total=task.get("total"),
+             detail=clean_text(detail, 200) if detail else None)
+
+
 # ───────────────────────── Error handling ─────────────────────────
 class UserError(Exception):
     """An expected, fixable problem. Shown as a clean message — no traceback."""
@@ -331,6 +427,8 @@ def make_progress(transient: bool = False, percent: bool = False) -> Progress:
 
     The description column takes whatever width is left and is cut with "…"
     instead of pushing the bar/time onto a second line on narrow screens."""
+    if JSON_EVENTS:
+        return _EventProgress()
     cols = [
         SpinnerColumn(),
         TextColumn(
@@ -1462,6 +1560,7 @@ def cmd_backup(cfg: dict, label: str = ""):
 
     excludes = cfg.get("exclude_patterns", [])
     storage  = get_storage(cfg)
+    emit("start", name=backup_name, storage=str(cfg.get("storage", "")))
 
     check_storage = getattr(storage, "preflight", None)
     if check_storage:
@@ -1499,17 +1598,20 @@ def cmd_backup(cfg: dict, label: str = ""):
     }
 
     console.print("  [bold]Step 1/4[/bold]  Collecting installed packages…")
+    emit_stage("packages", "Collecting installed packages", "start", 1, 4)
     pkgs = get_installed_packages()
     meta["packages"] = pkgs
     pkg_file = tmp_dir / "packages.txt"
     pkg_file.write_text("\n".join(pkgs))
     console.print(f"  {status_icon(True)} Found [bold green]{len(pkgs)}[/bold green] installed packages")
     log("INFO", f"Collected {len(pkgs)} packages")
+    emit_stage("packages", "Collecting installed packages", "complete", 1, 4)
 
     console.print()
     console.print("  [bold]Step 2/4[/bold]  " +
                   ("Archiving & uploading directories…" if streaming else "Archiving directories…"))
     console.print()
+    emit_stage("archive", "Archiving directories", "start", 2, 4)
 
     with make_progress() as progress:
         archive_items = [
@@ -1562,14 +1664,19 @@ def cmd_backup(cfg: dict, label: str = ""):
                 console.print(f"  [red]✗ Failed to archive {src}: {escape(str(e))}[/red]")
                 log("ERROR", f"Archive failed for {src}: {e}")
 
+    emit_stage("archive", "Archiving directories", "complete", 2, 4)
+
     console.print()
     console.print("  [bold]Step 3/4[/bold]  Writing manifest…")
+    emit_stage("manifest", "Writing manifest", "start", 3, 4)
     write_manifest(tmp_dir, meta)
     console.print(f"  {status_icon(True)} Manifest written")
+    emit_stage("manifest", "Writing manifest", "complete", 3, 4)
 
     console.print()
     console.print(f"  [bold]Step 4/4[/bold]  Uploading to [bold cyan]{cfg['storage'].upper()}[/bold cyan]…")
     console.print()
+    emit_stage("upload", f"Uploading to {cfg['storage']}", "start", 4, 4)
 
     location = ""
     upload_error = None
@@ -1586,8 +1693,10 @@ def cmd_backup(cfg: dict, label: str = ""):
                 progress.remove_task(t.id)
 
     if upload_error is not None:
+        emit_stage("upload", f"Uploading to {cfg['storage']}", "failed", 4, 4)
         log("ERROR", f"Upload failed: {upload_error}")
         title, message, hint = _explain(upload_error)
+        emit("error", message=clean_text(message), hint=clean_text(hint), exit_code=1)
         print_error(f"Upload failed — {title}", message, hint)
         if streaming:
             _abort_backup()        # remove the incomplete release so it never counts as a backup
@@ -1617,6 +1726,10 @@ def cmd_backup(cfg: dict, label: str = ""):
         padding=(0, 2),
     ))
     log("INFO", f"Backup completed: {backup_name} ({human_size(total_size)})")
+    emit_stage("upload", f"Uploading to {cfg['storage']}", "complete", 4, 4)
+    emit("result", ok=True, name=backup_name, size=total_size,
+         packages=len(pkgs), archives=len(meta["files"]),
+         verified=None, storage=str(cfg.get("storage", "")))
 
 
 def cmd_restore(cfg: dict, backup_name: str = ""):
@@ -1790,6 +1903,19 @@ def cmd_list(cfg: dict):
 
     storage = get_storage(cfg)
     backups = storage.list_backups()
+
+    if JSON_EVENTS:
+        for b in backups:
+            compression = b.get("compression")
+            emit("backup",
+                 name=clean_text(b.get("name") or "", 200),
+                 date=clean_text(b.get("date") or "", 40),
+                 label=clean_text(b.get("label") or "", 200),
+                 packages=_count(b.get("packages")),
+                 size=_backup_size(b) if b.get("files") else 0,
+                 version=clean_text(b.get("version") or "", 40),
+                 compression=clean_text(compression.upper() if isinstance(compression, str) else "", 12))
+        emit("result", ok=True, count=len(backups))
 
     if not backups:
         console.print("  [yellow]No backups found.[/yellow]")
@@ -2179,6 +2305,7 @@ def cmd_logs(lines: int = 40):
     print_section("LOGS", str(LOG_FILE))
     if not LOG_FILE.exists():
         console.print("  [dim]No log file yet.[/dim]")
+        emit("result", ok=True, count=0, missing=True)
         return
     all_lines = LOG_FILE.read_text().splitlines()
     if not DEBUG:
@@ -2186,9 +2313,22 @@ def cmd_logs(lines: int = 40):
     log_lines = all_lines[-lines:]
     if not log_lines:
         console.print("  [dim]No log entries.[/dim]")
+        emit("result", ok=True, count=0)
         return
     if not DEBUG:
         console.print("  [dim]Tip: add --debug to also show saved tracebacks.[/dim]\n")
+    if JSON_EVENTS:
+        for line in log_lines:
+            if "[ERROR]" in line:
+                level = "ERROR"
+            elif "[WARN" in line:
+                level = "WARN"
+            elif "[TRACE]" in line:
+                level = "TRACE"
+            else:
+                level = "INFO"
+            emit("log", level=level, message=clean_text(line, 2000))
+        emit("result", ok=True, count=len(log_lines))
     for line in log_lines:
         safe = _safe_meta(line, 1000, default="")
         if "[ERROR]" in line:
@@ -2625,6 +2765,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--name",  "-n", default="")
     parser.add_argument("--lines", default=40, type=int)
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--json-events", action="store_true",
+                        help="emit machine-readable JSON lines on stdout (list, logs, backup)")
     parser.add_argument("--version", "-v", action="store_true")
     parser.add_argument("--help", "-h", action="store_true")
     return parser
@@ -2647,9 +2789,20 @@ def _abort():
 
 
 def main(argv=None):
-    global DEBUG
+    global DEBUG, JSON_EVENTS, console
     args = build_parser().parse_args(argv)
     DEBUG = DEBUG or args.debug
+
+    if getattr(args, "json_events", False):
+        JSON_EVENTS = True
+        console = Console(stderr=True)      # human text leaves stdout alone
+        if args.command not in EVENT_COMMANDS:
+            print_error(
+                "Unsupported command for --json-events",
+                f"--json-events is only available for: {', '.join(EVENT_COMMANDS)}.",
+                "Run the command without the flag for the interactive output.",
+            )
+            sys.exit(2)
 
     if args.version:
         print(f"termux-sync v{VERSION}")
@@ -2679,8 +2832,12 @@ def main(argv=None):
         }
         handlers[args.command]()
     except KeyboardInterrupt:
+        emit("cancelled", reason="interrupted")
         _abort()
     except Exception as exc:
+        if JSON_EVENTS:
+            _, message, hint = _explain(exc)
+            emit("error", message=clean_text(message), hint=clean_text(hint), exit_code=1)
         handle_crash(exc)
         sys.exit(1)
 
