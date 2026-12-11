@@ -175,9 +175,13 @@ The user interrupted the operation. Emitted on `Ctrl+C` before exit `130`.
    delimited.
 3. **Untrusted text is sanitized.** Every value that can come from storage, a
    log file or a subprocess has terminal escapes (CSI, OSC, DCS), control
-   characters and embedded newlines removed before it is emitted.
-4. **Secret shapes are redacted.** GitHub tokens, `github_pat_`, AWS keys and
-   Slack tokens are replaced with `[redacted]` in emitted text.
+   characters, bidi controls and embedded newlines removed before it is
+   emitted. Line and paragraph separators (U+2028, U+2029) are written as
+   JSON `\u2028`/`\u2029` escapes, so a reader that splits the stream with
+   `str.splitlines()` still sees exactly one event per line.
+4. **Secrets are redacted.** GitHub tokens, `github_pat_`, AWS keys and Slack
+   tokens are replaced with `[redacted]` in emitted text, and the configured
+   `github_token` and `encrypt_password` values are removed verbatim.
 5. **No schema change without discussion.** Fields may be added; existing
    fields keep their meaning inside protocol version `1`.
 

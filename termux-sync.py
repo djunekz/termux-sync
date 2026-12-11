@@ -147,8 +147,17 @@ def load_config() -> dict:
             ) from e
         for k, v in DEFAULT_CONFIG.items():
             data.setdefault(k, v)
+        _register_config_secrets(data)
         return data
-    return dict(DEFAULT_CONFIG)
+    data = dict(DEFAULT_CONFIG)
+    _register_config_secrets(data)
+    return data
+
+
+def _register_config_secrets(cfg: dict):
+    """Remember credentials so clean_text can redact the configured values."""
+    values = {str(cfg.get("github_token") or ""), str(cfg.get("encrypt_password") or "")}
+    _CONFIG_SECRETS[:] = sorted((v for v in values if len(v) >= 8), key=len, reverse=True)
 
 
 def save_config(cfg: dict):
@@ -187,9 +196,15 @@ _SECRET_SHAPES = re.compile(
     r"|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9-]{10,})"
 )
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Bidi overrides and isolates can reorder a rendered line even though they are
+# not control characters, so they are stripped with the rest of the invisible
+# text. U+2028/U+2029 are handled by ensure_ascii in emit(), as JSON escapes
+# they can never reach a str.splitlines() reader as a line break.
+_BIDI_CHARS    = re.compile("[\u202a-\u202e\u2066-\u2069]")
 _RICH_MARKUP   = re.compile(r"\[/?[A-Za-z][^\[\]]{0,60}\]")
 
 _EVENT_STAGE = {"id": ""}
+_CONFIG_SECRETS: list[str] = []
 
 
 def clean_text(value, maxlen: int = 4000) -> str:
@@ -200,18 +215,42 @@ def clean_text(value, maxlen: int = 4000) -> str:
     terminal title or inject a newline into a one-line payload."""
     text = _ESCAPE_SEQUENCE.sub("", str(value))
     text = _CONTROL_CHARS.sub("", text)
+    text = _BIDI_CHARS.sub("", text)
     text = _SECRET_SHAPES.sub("[redacted]", text)
+    for secret in _CONFIG_SECRETS:
+        if secret in text:
+            text = text.replace(secret, "[redacted]")
     return text[:maxlen]
+
+
+def clean_note(value, maxlen: int = 4000) -> str:
+    """Clean text that was written by us and may carry Rich markup."""
+    return clean_text(_RICH_MARKUP.sub("", str(value)), maxlen)
 
 
 def emit(event: str, **fields):
     """Write one JSON event to stdout. A no-op outside events mode."""
+    global JSON_EVENTS
     if not JSON_EVENTS:
         return
     payload = {"v": EVENT_PROTOCOL, "event": event}
     payload.update(fields)
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The consumer went away (for example the TUI cancelled): stop
+        # emitting and let the command finish instead of dying with a
+        # traceback that tries to write another event into the closed pipe.
+        JSON_EVENTS = False
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                os.close(devnull)
+        except OSError:
+            pass
 
 
 def emit_stage(stage_id: str, label: str, state: str, index: int = 0, total: int = 0):
@@ -1696,7 +1735,7 @@ def cmd_backup(cfg: dict, label: str = ""):
         emit_stage("upload", f"Uploading to {cfg['storage']}", "failed", 4, 4)
         log("ERROR", f"Upload failed: {upload_error}")
         title, message, hint = _explain(upload_error)
-        emit("error", message=clean_text(message), hint=clean_text(hint), exit_code=1)
+        emit("error", message=clean_note(message), hint=clean_note(hint), exit_code=1)
         print_error(f"Upload failed — {title}", message, hint)
         if streaming:
             _abort_backup()        # remove the incomplete release so it never counts as a backup
@@ -2837,7 +2876,7 @@ def main(argv=None):
     except Exception as exc:
         if JSON_EVENTS:
             _, message, hint = _explain(exc)
-            emit("error", message=clean_text(message), hint=clean_text(hint), exit_code=1)
+            emit("error", message=clean_note(message), hint=clean_note(hint), exit_code=1)
         handle_crash(exc)
         sys.exit(1)
 

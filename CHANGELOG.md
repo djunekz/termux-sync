@@ -14,9 +14,12 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
   object per line (`start`, `backup`, `stage`, `progress`, `log`, `result`,
   `error`, `cancelled`, protocol `v: 1`) and the Rich output moves to stderr,
   so another program can drive termux-sync without scraping the terminal.
-  Text that comes from storage or a log file has escape sequences and control
-  characters stripped, and credential-shaped strings are redacted before they
-  are emitted. The protocol is documented in `docs/json-events.md`. Other
+  Text that comes from storage or a log file has escape sequences, control
+  characters and bidi overrides stripped, line/paragraph separators escaped,
+  and credential-shaped strings plus the configured token and encryption
+  password are redacted before they are emitted. A consumer that closes the
+  pipe early no longer turns a backup into a traceback. The protocol is
+  documented in `docs/json-events.md`. Other
   commands reject the flag for now. Interactive commands are unaffected when
   the flag is absent.
 

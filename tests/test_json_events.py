@@ -53,6 +53,30 @@ def test_list_emits_one_event_per_backup(json_mode, monkeypatch, capsys, local_c
     assert payloads[1] == {"v": 1, "event": "result", "ok": True, "count": 1}
 
 
+def test_line_breaking_and_bidi_characters_are_neutralised(json_mode, monkeypatch, capsys, local_cfg):
+    hostile = {
+        "name": "termux_backup_1",
+        "date": "2026-01-01T00:00:00",
+        "label": "safe\u2028label\u2029x\u202aevil\u2066y",
+        "packages": [],
+        "files": {},
+        "version": "1.3.10",
+        "compression": "gz",
+    }
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: FakeStorage([hostile]))
+
+    ts.cmd_list(local_cfg)
+
+    raw = capsys.readouterr().out
+    lines = [line for line in raw.splitlines() if line.strip()]
+    assert len(lines) == 2                       # one backup + one result
+    assert "\\u2028" in raw and "\\u2029" in raw  # escaped, never raw breaks
+    backup = json.loads(lines[0])
+    assert "\u202a" not in backup["label"]
+    assert "\u2066" not in backup["label"]
+    assert "safe" in backup["label"] and "label" in backup["label"]
+
+
 def test_list_output_is_json_only(json_mode, monkeypatch, capsys, local_cfg):
     monkeypatch.setattr(ts, "get_storage", lambda cfg: FakeStorage([]))
 
@@ -113,6 +137,55 @@ def test_backup_progress_events_carry_the_active_stage(json_mode, termux_tree, l
     stages = {p["stage"] for p in events(capsys) if p["event"] == "progress"}
     assert stages
     assert "" not in stages
+
+
+def test_backup_upload_failure_emits_a_clean_error(json_mode, termux_tree, local_cfg, monkeypatch, capsys):
+    class FailingUpload:
+        def upload(self, *_args):
+            raise ts.UserError(
+                "upload refused",
+                hint="Try [bold]later[/bold].",
+                title="Upload error",
+            )
+
+        def delete_old(self, *_args):
+            pass
+
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: FailingUpload())
+
+    ts.cmd_backup(local_cfg)
+
+    payloads = events(capsys)
+    stages = [p for p in payloads if p["event"] == "stage"]
+    assert stages[-1]["state"] == "failed"
+    error = [p for p in payloads if p["event"] == "error"][-1]
+    assert error["message"] == "upload refused"
+    assert error["hint"] == "Try later."
+    assert error["exit_code"] == 1
+
+
+def test_backup_streaming_failure_aborts_the_release(json_mode, termux_tree, local_cfg, monkeypatch, capsys):
+    class FailingStream:
+        def begin_stream(self, *_args):
+            pass
+
+        def stream_sink(self, *_args):
+            return None
+
+        def abort_stream(self, *_args):
+            pass
+
+        def upload(self, *_args):
+            raise ts.UserError("stream died", title="Upload error")
+
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: FailingStream())
+
+    ts.cmd_backup(local_cfg)
+
+    captured = capsys.readouterr()
+    payloads = [json.loads(line) for line in captured.out.splitlines() if line.strip()]
+    assert "incomplete backup was removed" in captured.err
+    assert [p for p in payloads if p["event"] == "error"][-1]["message"] == "stream died"
 
 
 def test_json_events_rejected_for_other_commands(capsys):
@@ -176,9 +249,56 @@ def test_progress_stand_in_tracks_tasks(json_mode, capsys, monkeypatch):
     assert all(p["stage"] == "archive" for p in payloads)
 
 
+def test_emit_survives_a_closed_pipe(json_mode, monkeypatch, capsys):
+    class ClosedPipe:
+        def write(self, *_args):
+            raise BrokenPipeError
+
+        def flush(self):
+            raise BrokenPipeError
+
+        def fileno(self):
+            raise OSError("closed")
+
+    monkeypatch.setattr(ts.sys, "stdout", ClosedPipe())
+
+    ts.emit("stage", id="archive", label="x", state="active")
+    ts.emit("result", ok=True)                   # must stay a silent no-op
+
+    assert ts.JSON_EVENTS is False
+    assert capsys.readouterr().out == ""
+
+
+def test_clean_text_redacts_configured_secrets(monkeypatch):
+    monkeypatch.setattr(ts, "_CONFIG_SECRETS", ["s3cr3t-value"])
+
+    assert ts.clean_text("token=s3cr3t-value") == "token=[redacted]"
+
+
+def test_load_config_registers_configured_secrets(monkeypatch, tmp_path):
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(json.dumps({
+        "github_token": "tok-abc-123456",
+        "encrypt_password": "pw-123456789",
+    }))
+    monkeypatch.setattr(ts, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(ts, "CONFIG_FILE", cfg_file)
+    monkeypatch.setattr(ts, "_CONFIG_SECRETS", [])
+
+    ts.load_config()
+
+    assert ts.clean_text("tok-abc-123456") == "[redacted]"
+    assert ts.clean_text("pw-123456789") == "[redacted]"
+    assert ts.clean_note("[bold]tok-abc-123456[/bold]") == "[redacted]"
+
+
 def test_main_emits_an_error_event(json_mode, monkeypatch, capsys):
     def explode(cfg):
-        raise ts.UserError("storage is unreachable", hint="Check the path.", title="Storage error")
+        raise ts.UserError(
+            "storage is [cyan]unreachable[/cyan]",
+            hint="Check the [bold]path[/bold].",
+            title="Storage error",
+        )
 
     saved_flag, saved_console = ts.JSON_EVENTS, ts.console
     monkeypatch.setattr(ts, "load_config", lambda: dict(ts.DEFAULT_CONFIG))
