@@ -110,6 +110,29 @@ def test_logs_emits_levels_and_redacts_secrets(json_mode, monkeypatch, capsys, t
     assert payloads[-1]["event"] == "result"
 
 
+def test_logs_labels_warnings(json_mode, monkeypatch, capsys, tmp_path):
+    log_file = tmp_path / "sync.log"
+    log_file.write_text("[2026-01-01 00:00:00] [WARN] disk almost full\n")
+    monkeypatch.setattr(ts, "LOG_FILE", log_file)
+
+    ts.cmd_logs()
+
+    logs = [p for p in events(capsys) if p["event"] == "log"]
+    assert [p["level"] for p in logs] == ["WARN"]
+
+
+def test_logs_reports_an_empty_file(json_mode, monkeypatch, capsys, tmp_path):
+    log_file = tmp_path / "sync.log"
+    log_file.write_text("")
+    monkeypatch.setattr(ts, "LOG_FILE", log_file)
+
+    ts.cmd_logs()
+
+    assert events(capsys) == [
+        {"v": 1, "event": "result", "ok": True, "count": 0},
+    ]
+
+
 def test_backup_emits_start_stages_and_result(json_mode, termux_tree, local_cfg, capsys):
     ts.cmd_backup(local_cfg)
 
@@ -290,6 +313,20 @@ def test_load_config_registers_configured_secrets(monkeypatch, tmp_path):
     assert ts.clean_text("tok-abc-123456") == "[redacted]"
     assert ts.clean_text("pw-123456789") == "[redacted]"
     assert ts.clean_note("[bold]tok-abc-123456[/bold]") == "[redacted]"
+
+
+def test_progress_update_without_detail(json_mode, capsys):
+    progress = ts.make_progress()
+
+    with progress as active:
+        task = active.add_task("Home directory", total=2)
+        active.update(task, completed=1)
+        active.update(task, description="[green]half")
+
+    payloads = events(capsys)
+    assert payloads[-2]["current"] == 1
+    assert payloads[-2]["detail"] is None
+    assert payloads[-1]["detail"] == "half"
 
 
 def test_main_emits_an_error_event(json_mode, monkeypatch, capsys):
