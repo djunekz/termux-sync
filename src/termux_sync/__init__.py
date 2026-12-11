@@ -250,6 +250,8 @@ def emit(event: str, **fields):
             finally:
                 os.close(devnull)
         except OSError:
+            # Best effort: without a fileno() the stream is already unreachable,
+            # and the human output on stderr still reports the real outcome.
             pass
 
 
