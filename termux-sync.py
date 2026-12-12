@@ -2607,26 +2607,26 @@ def _cmd_clear_cache_events(yes: bool) -> None:
     _op_start("clear-cache")
 
     freed = 0
-    targets = []
+    targets: list[str] = []
     warnings = False
     for label, path in CACHE_TARGETS:
         if not path.exists():
             continue
         try:
             size = dir_size(path)
-            failed = False
+            failed = 0
             for child in path.iterdir():
                 try:
                     if child.is_dir() and not child.is_symlink():
                         shutil.rmtree(child)
                     else:
                         child.unlink(missing_ok=True)
-                except Exception as e:
-                    failed = True
-                    _emit_log("WARN", f"Could not remove {child}: {e}")
+                except Exception:
+                    failed += 1
             if failed:
                 # The label is a success only when its whole directory is gone.
                 warnings = True
+                _emit_log("WARN", f"Failed to remove {failed} item(s) from {label}")
                 continue
             freed += size
             targets.append(label)
@@ -2636,7 +2636,7 @@ def _cmd_clear_cache_events(yes: bool) -> None:
             _emit_log("WARN", f"Failed to clear {path}: {e}")
 
     emit("result", ok=True, command="clear-cache", freed=freed,
-         targets=targets, warnings=warnings)
+         targets=[clean_text(t, 200) for t in targets], warnings=warnings)
 
 
 def cmd_clear_cache(yes: bool = False):

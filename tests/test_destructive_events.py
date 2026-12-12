@@ -225,3 +225,21 @@ def test_clear_cache_human_yes_selects_all(config_home, tmp_path, monkeypatch):
     monkeypatch.setattr(ts, "CACHE_TARGETS", [("cache", cache)])
     ts.cmd_clear_cache(yes=True)
     assert list(cache.iterdir()) == []
+
+
+def test_clear_cache_human_without_yes_confirms_first(config_home, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "junk").write_text("x")
+    monkeypatch.setattr(ts, "CACHE_TARGETS", [("cache", cache)])
+    asked = []
+
+    def deny(*args, **kwargs):
+        asked.append(args)
+        return False
+
+    monkeypatch.setattr(ts, "Prompt", types.SimpleNamespace(ask=lambda *a, **k: ""))
+    monkeypatch.setattr(ts, "Confirm", types.SimpleNamespace(ask=deny))
+    ts.cmd_clear_cache()
+    assert asked
+    assert (cache / "junk").exists()
