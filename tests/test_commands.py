@@ -308,7 +308,7 @@ def test_import_config_keeps_existing_secrets(config_home, tmp_path):
     ts.save_config(dict(ts.DEFAULT_CONFIG, github_token="real-token"))
     incoming = tmp_path / "in.json"
     incoming.write_text(json.dumps({"github_token": "*** REDACTED ***", "max_backups": 9, "compression": "lzma"}))
-    ts.cmd_import_config(str(incoming))
+    ts.cmd_import_config(str(incoming), yes=True)
     cfg = ts.load_config()
     assert cfg["github_token"] == "real-token"
     assert cfg["max_backups"] == 9

@@ -183,7 +183,8 @@ ISSUES_URL = "https://github.com/djunekz/termux-sync/issues"
 # stdout without filtering. The protocol is documented in docs/json-events.md.
 JSON_EVENTS      = False
 EVENT_PROTOCOL   = 1
-EVENT_COMMANDS   = ("list", "logs", "backup", "delete", "clear-logs", "clear-cache")
+EVENT_COMMANDS   = ("list", "logs", "backup", "delete", "clear-logs", "clear-cache",
+                    "import-config")
 
 _ESCAPE_SEQUENCE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"      # OSC … BEL / ST
@@ -2741,6 +2742,69 @@ def cmd_clear_cache(yes: bool = False):
     console.print(f"  [bold green]Done![/bold green] Freed approximately [bold]{human_size(cleared)}[/bold]\n")
 
 
+def _read_config_export(src: Path) -> dict:
+    """Read a config export and reject anything that is not a JSON object."""
+    if not src.exists():
+        raise UserError(str(src), hint="Check the path and try again.", title="File not found")
+
+    try:
+        with open(src) as f:
+            new_cfg = json.load(f)
+    except json.JSONDecodeError as e:
+        raise UserError(
+            f"{src}\nLine {e.lineno}, column {e.colno}: {e.msg}",
+            hint=("Make sure the file is a valid JSON export from "
+                  "[bold]termux-sync export-config[/bold]."),
+            title="Not a valid JSON file",
+        ) from e
+
+    if not isinstance(new_cfg, dict):
+        raise UserError(
+            f"{src}\nThe top level of the file must be a JSON object.",
+            hint=("Make sure the file is a valid JSON export from "
+                  "[bold]termux-sync export-config[/bold]."),
+            title="Not a valid config file",
+        )
+
+    return new_cfg
+
+
+def _apply_config_import(existing: dict, new_cfg: dict) -> None:
+    """Merge an import into the current config, keeping redacted secrets."""
+    for k, v in new_cfg.items():
+        if isinstance(v, str) and "REDACTED" in v:
+            continue
+        existing[k] = v
+
+    if existing.get("compression") not in ("gz", "bz2", "xz"):
+        existing["compression"] = "gz"
+
+
+def _cmd_import_config_events(input_path: str, yes: bool) -> None:
+    _require_yes("import-config", yes)
+
+    raw = str(input_path or "").strip()
+    if not raw:
+        emit("error",
+             message="import-config needs a config file path.",
+             hint="Pass the path to a JSON export.",
+             exit_code=2)
+        sys.exit(2)
+
+    src = Path(raw).expanduser()
+    new_cfg = _read_config_export(src)
+
+    target = clean_text(short_path(src), 400)
+    _op_start("import-config", target=target)
+
+    existing = load_config()
+    _apply_config_import(existing, new_cfg)
+    save_config(existing)
+
+    emit("result", ok=True, command="import-config", target=target)
+    log("INFO", f"Config imported from {src}")
+
+
 def cmd_export_config(output_path: str = "", yes: bool = False):
     print_section("EXPORT CONFIG", "Save configuration to a file")
 
@@ -2759,6 +2823,11 @@ def cmd_export_config(output_path: str = "", yes: bool = False):
         )
 
     out = Path(output_path).expanduser()
+    if out.exists() and not yes:
+        if not Confirm.ask(f"  [bold]Overwrite {escape(str(out))}?[/bold]", default=False):
+            console.print("  [dim]Cancelled.[/dim]\n")
+            return
+
     with open(out, "w") as f:
         json.dump(safe_cfg, f, indent=2)
 
@@ -2768,41 +2837,25 @@ def cmd_export_config(output_path: str = "", yes: bool = False):
 
 
 def cmd_import_config(input_path: str = "", yes: bool = False):
+    if JSON_EVENTS:
+        return _cmd_import_config_events(input_path, yes)
+
     print_section("IMPORT CONFIG", "Load configuration from a file")
 
     if not input_path:
         input_path = Prompt.ask("  Path to config file")
 
     src = Path(input_path).expanduser()
-    if not src.exists():
-        raise UserError(str(src), hint="Check the path and try again.", title="File not found")
+    new_cfg = _read_config_export(src)
 
-    try:
-        with open(src) as f:
-            new_cfg = json.load(f)
-    except json.JSONDecodeError as e:
-        raise UserError(
-            f"{src}\nLine {e.lineno}, column {e.colno}: {e.msg}",
-            hint="Make sure the file is a valid JSON export from [bold]termux-sync export-config[/bold].",
-            title="Not a valid JSON file",
-        ) from e
-
-    if not isinstance(new_cfg, dict):
-        raise UserError(
-            f"{src}\nThe top level of the file must be a JSON object.",
-            hint="Make sure the file is a valid JSON export from [bold]termux-sync export-config[/bold].",
-            title="Not a valid config file",
-        )
+    if not yes and not Confirm.ask(
+        "  [bold]Overwrite the current configuration?[/bold]", default=False
+    ):
+        console.print("  [dim]Cancelled.[/dim]\n")
+        return
 
     existing = load_config()
-
-    for k, v in new_cfg.items():
-        if isinstance(v, str) and "REDACTED" in v:
-            continue
-        existing[k] = v
-
-    if existing.get("compression") not in ("gz", "bz2", "xz"):
-        existing["compression"] = "gz"
+    _apply_config_import(existing, new_cfg)
 
     save_config(existing)
     console.print(f"\n  [bold green]✓ Configuration imported from:[/bold green] [white]{src}[/white]\n")

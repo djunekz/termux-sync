@@ -243,3 +243,84 @@ def test_clear_cache_human_without_yes_confirms_first(config_home, tmp_path, mon
     ts.cmd_clear_cache()
     assert asked
     assert (cache / "junk").exists()
+
+
+def test_import_config_events_requires_yes(json_mode, config_home, tmp_path, capsys):
+    source = tmp_path / "cfg.json"
+    source.write_text('{"storage": "local"}')
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_import_config(str(source))
+    assert exc.value.code == 2
+    assert not ts.CONFIG_FILE.exists()
+
+
+def test_import_config_events_skips_redacted_values(json_mode, config_home, tmp_path, capsys):
+    ts.save_config({"storage": "github", "github_token": "secret-token-value"})
+    source = tmp_path / "cfg.json"
+    source.write_text('{"storage": "local", "github_token": "*** REDACTED ***"}')
+    ts.cmd_import_config(str(source), yes=True)
+    payloads = events(capsys)
+    assert [p["event"] for p in payloads] == ["start", "result"]
+    saved = json.loads(ts.CONFIG_FILE.read_text())
+    assert saved["storage"] == "local"
+    assert saved["github_token"] == "secret-token-value"
+    assert "REDACTED" not in payloads[-1]["target"]
+
+
+def test_import_config_events_rejects_empty_path(json_mode, config_home, capsys):
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_import_config("", yes=True)
+    assert exc.value.code == 2
+    payloads = events(capsys)
+    assert [p["event"] for p in payloads] == ["error"]
+    assert payloads[-1]["exit_code"] == 2
+    assert not ts.CONFIG_FILE.exists()
+
+
+def test_import_config_via_main_emits_events(json_mode, config_home, tmp_path, capsys):
+    source = tmp_path / "cfg.json"
+    source.write_text('{"storage": "local"}')
+    ts.main(["import-config", str(source), "--json-events", "--yes"])
+    payloads = events(capsys)
+    assert [p["event"] for p in payloads] == ["start", "result"]
+    assert payloads[0]["command"] == "import-config"
+
+
+def test_import_config_human_prompt_can_decline(config_home, tmp_path, monkeypatch, capsys):
+    source = tmp_path / "cfg.json"
+    source.write_text('{"storage": "local"}')
+    monkeypatch.setattr(ts.Confirm, "ask", staticmethod(lambda *a, **k: False))
+    ts.cmd_import_config(str(source))
+    assert not ts.CONFIG_FILE.exists()
+
+
+def test_import_config_human_yes_skips_prompt(config_home, tmp_path, monkeypatch):
+    source = tmp_path / "cfg.json"
+    source.write_text('{"storage": "local"}')
+    monkeypatch.setattr(
+        ts,
+        "Confirm",
+        types.SimpleNamespace(ask=lambda *a, **k: (_ for _ in ()).throw(AssertionError)),
+    )
+    ts.cmd_import_config(str(source), yes=True)
+    assert json.loads(ts.CONFIG_FILE.read_text())["storage"] == "local"
+
+
+def test_export_config_asks_before_overwriting(config_home, tmp_path, monkeypatch, capsys):
+    target = tmp_path / "out.json"
+    target.write_text("old")
+    monkeypatch.setattr(ts.Confirm, "ask", staticmethod(lambda *a, **k: False))
+    ts.cmd_export_config(str(target))
+    assert target.read_text() == "old"
+
+
+def test_export_config_yes_overwrites_existing(config_home, tmp_path, monkeypatch):
+    target = tmp_path / "out.json"
+    target.write_text("old")
+    monkeypatch.setattr(
+        ts,
+        "Confirm",
+        types.SimpleNamespace(ask=lambda *a, **k: (_ for _ in ()).throw(AssertionError)),
+    )
+    ts.cmd_export_config(str(target), yes=True)
+    assert json.loads(target.read_text())["storage"] == "local"
