@@ -114,6 +114,42 @@ def test_delete_events_via_main_emits_start_and_result(
     assert storage.deleted == ["b1"]
 
 
+def test_clear_logs_events_requires_yes(json_mode, config_home, capsys):
+    ts.LOG_FILE.write_text("keep me")
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_clear_logs()
+    assert exc.value.code == 2
+    assert ts.LOG_FILE.read_text() == "keep me"
+
+
+def test_clear_logs_events_reports_freed_size(json_mode, config_home, capsys):
+    ts.LOG_FILE.write_text("x" * 2048)
+    ts.cmd_clear_logs(yes=True)
+    payloads = events(capsys)
+    assert [p["event"] for p in payloads] == ["start", "result"]
+    assert payloads[1]["freed"] == 2048
+    assert payloads[1]["missing"] is False
+    assert ts.LOG_FILE.read_text() == ""
+
+
+def test_clear_logs_events_missing_file(json_mode, config_home, capsys):
+    ts.cmd_clear_logs(yes=True)
+    payloads = events(capsys)
+    assert payloads[-1]["missing"] is True
+    assert payloads[-1]["freed"] == 0
+
+
+def test_clear_logs_human_yes_skips_prompt(config_home, monkeypatch):
+    ts.LOG_FILE.write_text("x")
+    monkeypatch.setattr(
+        ts,
+        "Confirm",
+        types.SimpleNamespace(ask=lambda *a, **k: (_ for _ in ()).throw(AssertionError)),
+    )
+    ts.cmd_clear_logs(yes=True)
+    assert ts.LOG_FILE.read_text() == ""
+
+
 def test_delete_human_yes_skips_prompt(local_cfg, monkeypatch):
     storage = DeleteStorage()
     monkeypatch.setattr(ts, "get_storage", lambda cfg: storage)

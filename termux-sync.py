@@ -183,7 +183,7 @@ ISSUES_URL = "https://github.com/djunekz/termux-sync/issues"
 # stdout without filtering. The protocol is documented in docs/json-events.md.
 JSON_EVENTS      = False
 EVENT_PROTOCOL   = 1
-EVENT_COMMANDS   = ("list", "logs", "backup", "delete")
+EVENT_COMMANDS   = ("list", "logs", "backup", "delete", "clear-logs")
 
 _ESCAPE_SEQUENCE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"      # OSC … BEL / ST
@@ -2435,7 +2435,23 @@ def cmd_logs(lines: int = 40):
             console.print(f"  [dim]{safe}[/dim]")
 
 
+def _cmd_clear_logs_events(yes: bool) -> None:
+    _require_yes("clear-logs", yes)
+    _op_start("clear-logs", target=str(LOG_FILE))
+
+    if not LOG_FILE.exists():
+        emit("result", ok=True, command="clear-logs", freed=0, missing=True)
+        return
+
+    freed = LOG_FILE.stat().st_size
+    LOG_FILE.write_text("")
+    emit("result", ok=True, command="clear-logs", freed=freed, missing=False)
+
+
 def cmd_clear_logs(yes: bool = False):
+    if JSON_EVENTS:
+        return _cmd_clear_logs_events(yes)
+
     print_section("CLEAR LOGS", str(LOG_FILE))
     if not LOG_FILE.exists():
         console.print("  [dim]Log file does not exist — nothing to clear.[/dim]\n")
@@ -2445,13 +2461,16 @@ def cmd_clear_logs(yes: bool = False):
     console.print(f"  Log file : [white]{LOG_FILE}[/white]")
     console.print(f"  Size     : [bold yellow]{human_size(size)}[/bold yellow]\n")
 
-    if not Confirm.ask("  [bold]Clear all log entries?[/bold]", default=False):
+    if not yes and not Confirm.ask("  [bold]Clear all log entries?[/bold]", default=False):
         console.print("  [dim]Cancelled.[/dim]\n")
         return
 
     LOG_FILE.write_text("")
+    if not yes:
+        # An interactive clear records who asked. A scripted --yes run leaves the
+        # file empty, where "cleared by user" would be misleading.
+        log("INFO", "Log file cleared by user")
     console.print("\n  [bold green]✓ Log file cleared.[/bold green]\n")
-    log("INFO", "Log file cleared by user")
 
 
 def dir_size(path: Path) -> int:
