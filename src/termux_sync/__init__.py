@@ -2792,16 +2792,19 @@ def _cmd_import_config_events(input_path: str, yes: bool) -> None:
         sys.exit(2)
 
     src = Path(raw).expanduser()
-    new_cfg = _read_config_export(src)
+    # Start before validation so a missing or corrupt source still reports a
+    # first event, and let load_config register the configured secrets before
+    # the path is sanitized into the result.
+    _op_start("import-config", target=clean_text(short_path(src), 400))
 
-    target = clean_text(short_path(src), 400)
-    _op_start("import-config", target=target)
+    new_cfg = _read_config_export(src)
 
     existing = load_config()
     _apply_config_import(existing, new_cfg)
     save_config(existing)
 
-    emit("result", ok=True, command="import-config", target=target)
+    emit("result", ok=True, command="import-config",
+         target=clean_text(short_path(src), 400))
     log("INFO", f"Config imported from {src}")
 
 

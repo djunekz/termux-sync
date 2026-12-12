@@ -277,6 +277,19 @@ def test_import_config_events_rejects_empty_path(json_mode, config_home, capsys)
     assert not ts.CONFIG_FILE.exists()
 
 
+def test_import_config_events_missing_source_starts_then_errors(
+    json_mode, config_home, tmp_path, capsys
+):
+    missing = tmp_path / "nope.json"
+    with pytest.raises(SystemExit) as exc:
+        ts.main(["import-config", str(missing), "--json-events", "--yes"])
+    assert exc.value.code == 1
+    payloads = events(capsys)
+    assert [p["event"] for p in payloads] == ["start", "error"]
+    assert payloads[-1]["exit_code"] == 1
+    assert not ts.CONFIG_FILE.exists()
+
+
 def test_import_config_via_main_emits_events(json_mode, config_home, tmp_path, capsys):
     source = tmp_path / "cfg.json"
     source.write_text('{"storage": "local"}')
@@ -289,9 +302,21 @@ def test_import_config_via_main_emits_events(json_mode, config_home, tmp_path, c
 def test_import_config_human_prompt_can_decline(config_home, tmp_path, monkeypatch, capsys):
     source = tmp_path / "cfg.json"
     source.write_text('{"storage": "local"}')
-    monkeypatch.setattr(ts.Confirm, "ask", staticmethod(lambda *a, **k: False))
+    monkeypatch.setattr(ts, "Confirm", types.SimpleNamespace(ask=lambda *a, **k: False))
     ts.cmd_import_config(str(source))
     assert not ts.CONFIG_FILE.exists()
+
+
+def test_import_config_human_decline_keeps_config_bytes(
+    config_home, tmp_path, monkeypatch
+):
+    ts.save_config(dict(ts.DEFAULT_CONFIG, max_backups=3))
+    before = ts.CONFIG_FILE.read_bytes()
+    source = tmp_path / "cfg.json"
+    source.write_text('{"max_backups": 9}')
+    monkeypatch.setattr(ts, "Confirm", types.SimpleNamespace(ask=lambda *a, **k: False))
+    ts.cmd_import_config(str(source))
+    assert ts.CONFIG_FILE.read_bytes() == before
 
 
 def test_import_config_human_yes_skips_prompt(config_home, tmp_path, monkeypatch):
@@ -309,7 +334,7 @@ def test_import_config_human_yes_skips_prompt(config_home, tmp_path, monkeypatch
 def test_export_config_asks_before_overwriting(config_home, tmp_path, monkeypatch, capsys):
     target = tmp_path / "out.json"
     target.write_text("old")
-    monkeypatch.setattr(ts.Confirm, "ask", staticmethod(lambda *a, **k: False))
+    monkeypatch.setattr(ts, "Confirm", types.SimpleNamespace(ask=lambda *a, **k: False))
     ts.cmd_export_config(str(target))
     assert target.read_text() == "old"
 
