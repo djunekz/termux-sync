@@ -267,6 +267,23 @@ def test_import_config_events_skips_redacted_values(json_mode, config_home, tmp_
     assert "REDACTED" not in payloads[-1]["target"]
 
 
+def test_import_config_events_redacts_secret_in_source_path(
+    json_mode, config_home, tmp_path, capsys
+):
+    token = "ghp-custom-secret-value-123"
+    ts.save_config(dict(ts.DEFAULT_CONFIG, github_token=token))
+    secret_dir = tmp_path / token
+    secret_dir.mkdir()
+    source = secret_dir / "cfg.json"
+    source.write_text('{"storage": "local"}')
+    ts.cmd_import_config(str(source), yes=True)
+    out = capsys.readouterr().out
+    payloads = [json.loads(line) for line in out.splitlines() if line.strip()]
+    assert [p["event"] for p in payloads] == ["start", "result"]
+    assert token not in out
+    assert all(token not in p["target"] for p in payloads)
+
+
 def test_import_config_events_rejects_empty_path(json_mode, config_home, capsys):
     with pytest.raises(SystemExit) as exc:
         ts.cmd_import_config("", yes=True)
