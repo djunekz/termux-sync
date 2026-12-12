@@ -183,7 +183,7 @@ ISSUES_URL = "https://github.com/djunekz/termux-sync/issues"
 # stdout without filtering. The protocol is documented in docs/json-events.md.
 JSON_EVENTS      = False
 EVENT_PROTOCOL   = 1
-EVENT_COMMANDS   = ("list", "logs", "backup", "delete", "clear-logs")
+EVENT_COMMANDS   = ("list", "logs", "backup", "delete", "clear-logs", "clear-cache")
 
 _ESCAPE_SEQUENCE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"      # OSC … BEL / ST
@@ -2602,7 +2602,47 @@ CACHE_TARGETS = [
 ]
 
 
+def _cmd_clear_cache_events(yes: bool) -> None:
+    _require_yes("clear-cache", yes)
+    _op_start("clear-cache")
+
+    freed = 0
+    targets = []
+    warnings = False
+    for label, path in CACHE_TARGETS:
+        if not path.exists():
+            continue
+        try:
+            size = dir_size(path)
+            failed = False
+            for child in path.iterdir():
+                try:
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink(missing_ok=True)
+                except Exception as e:
+                    failed = True
+                    _emit_log("WARN", f"Could not remove {child}: {e}")
+            if failed:
+                # The label is a success only when its whole directory is gone.
+                warnings = True
+                continue
+            freed += size
+            targets.append(label)
+            log("INFO", f"Cleared cache: {path} ({human_size(size)})")
+        except Exception as e:
+            warnings = True
+            _emit_log("WARN", f"Failed to clear {path}: {e}")
+
+    emit("result", ok=True, command="clear-cache", freed=freed,
+         targets=targets, warnings=warnings)
+
+
 def cmd_clear_cache(yes: bool = False):
+    if JSON_EVENTS:
+        return _cmd_clear_cache_events(yes)
+
     print_section("CLEAR CACHE", "Remove temporary and cached files")
 
     existing = []
@@ -2628,26 +2668,32 @@ def cmd_clear_cache(yes: bool = False):
     console.print(tbl)
     console.print(f"\n  Total reclaimable: [bold yellow]{human_size(total_size)}[/bold yellow]\n")
 
-    console.print("  [dim]Enter numbers to clear (comma-separated), or press Enter to select all:[/dim]")
-    raw_choice = Prompt.ask("  Target (e.g. 1,3 or Enter=all)", default="")
-    if raw_choice.strip():
-        try:
-            indices  = [int(x.strip()) - 1 for x in raw_choice.split(",") if x.strip()]
-            selected = [existing[i] for i in indices if 0 <= i < len(existing)]
-        except (ValueError, IndexError):
-            console.print("  [red]Invalid selection. Aborting.[/red]\n")
-            return
-    else:
+    if yes:
         selected = existing
+    else:
+        console.print(
+            "  [dim]Enter numbers to clear (comma-separated), or press Enter to select all:[/dim]"
+        )
+        raw_choice = Prompt.ask("  Target (e.g. 1,3 or Enter=all)", default="")
+        if raw_choice.strip():
+            try:
+                indices  = [int(x.strip()) - 1 for x in raw_choice.split(",") if x.strip()]
+                selected = [existing[i] for i in indices if 0 <= i < len(existing)]
+            except (ValueError, IndexError):
+                console.print("  [red]Invalid selection. Aborting.[/red]\n")
+                return
+        else:
+            selected = existing
 
     if not selected:
         console.print("  [yellow]No targets selected.[/yellow]\n")
         return
 
-    first = Confirm.ask("  [bold]Proceed with clearing cache?[/bold]", default=False)
-    if not first:
-        console.print("\n  [yellow]Aborted.[/yellow]\n")
-        return
+    if not yes:
+        first = Confirm.ask("  [bold]Proceed with clearing cache?[/bold]", default=False)
+        if not first:
+            console.print("\n  [yellow]Aborted.[/yellow]\n")
+            return
 
     console.print()
     console.print("  [bold yellow]The following will be permanently deleted:[/bold yellow]\n")
@@ -2655,10 +2701,12 @@ def cmd_clear_cache(yes: bool = False):
         console.print(f"    [red]✗[/red]  {label}  [dim]({human_size(size)})[/dim]")
     console.print()
 
-    second = Confirm.ask("  [bold red]Are you sure? This cannot be undone.[/bold red]", default=False)
-    if not second:
-        console.print("\n  [yellow]Aborted.[/yellow]\n")
-        return
+    if not yes:
+        second = Confirm.ask("  [bold red]Are you sure? This cannot be undone.[/bold red]",
+                             default=False)
+        if not second:
+            console.print("\n  [yellow]Aborted.[/yellow]\n")
+            return
 
     console.print()
 

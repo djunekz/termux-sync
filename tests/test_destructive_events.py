@@ -164,3 +164,64 @@ def test_delete_human_yes_skips_prompt(local_cfg, monkeypatch):
     )
     ts.cmd_delete(local_cfg, backup_name="b1", yes=True)
     assert storage.deleted == ["b1"]
+
+
+def test_clear_cache_events_requires_yes(json_mode, config_home, tmp_path, monkeypatch, capsys):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "junk").write_text("x")
+    monkeypatch.setattr(ts, "CACHE_TARGETS", [("cache", cache)])
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_clear_cache()
+    assert exc.value.code == 2
+    assert (cache / "junk").exists()
+
+
+def test_clear_cache_events_reports_freed_and_targets(
+    json_mode, config_home, tmp_path, monkeypatch, capsys
+):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "junk").write_text("x" * 100)
+    monkeypatch.setattr(ts, "CACHE_TARGETS", [("cache", cache)])
+    ts.cmd_clear_cache(yes=True)
+    payloads = events(capsys)
+    assert [p["event"] for p in payloads] == ["start", "result"]
+    assert payloads[1]["freed"] == 100
+    assert payloads[1]["targets"] == ["cache"]
+    assert payloads[1]["warnings"] is False
+
+
+def test_clear_cache_events_continues_after_failure(
+    json_mode, config_home, tmp_path, monkeypatch, capsys
+):
+    good = tmp_path / "good"
+    good.mkdir()
+    (good / "junk").write_text("x" * 10)
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    (missing / "junk").write_text("x" * 20)
+    real_unlink = ts.Path.unlink
+
+    def flaky_unlink(self, *args, **kwargs):
+        if self.parent == missing:
+            raise PermissionError("nope")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(ts.Path, "unlink", flaky_unlink)
+    monkeypatch.setattr(ts, "CACHE_TARGETS", [("missing", missing), ("good", good)])
+    ts.cmd_clear_cache(yes=True)
+    payloads = events(capsys)
+    assert payloads[-1]["freed"] == 10
+    assert payloads[-1]["targets"] == ["good"]
+    assert payloads[-1]["warnings"] is True
+    assert any(p["event"] == "log" and p["level"] == "WARN" for p in payloads)
+
+
+def test_clear_cache_human_yes_selects_all(config_home, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "junk").write_text("x")
+    monkeypatch.setattr(ts, "CACHE_TARGETS", [("cache", cache)])
+    ts.cmd_clear_cache(yes=True)
+    assert list(cache.iterdir()) == []
