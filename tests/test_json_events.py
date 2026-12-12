@@ -215,7 +215,7 @@ def test_json_events_rejected_for_other_commands(capsys):
     saved_flag, saved_console = ts.JSON_EVENTS, ts.console
     try:
         with pytest.raises(SystemExit) as exit_info:
-            ts.main(["delete", "--json-events"])
+            ts.main(["status", "--json-events"])
     finally:
         ts.JSON_EVENTS, ts.console = saved_flag, saved_console
 

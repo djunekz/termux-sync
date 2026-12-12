@@ -1,6 +1,7 @@
 import json
+import types
 
-import pytest  # noqa: F401  (fixtures/parametrize used by later tests in this module)
+import pytest
 
 import termux_sync as ts
 
@@ -21,3 +22,62 @@ def test_short_yes_alias_is_accepted(config_home):
 def test_help_lists_yes(capsys):
     ts.main(["--help"])
     assert "--yes" in capsys.readouterr().out
+
+
+class DeleteStorage:
+    def __init__(self):
+        self.deleted = []
+
+    def list_backups(self):
+        return [{"name": "b1", "date": "2026-01-01T00:00:00", "label": "",
+                 "packages": [], "files": {}, "version": "1.3.10", "compression": "gz"}]
+
+    def delete_backup(self, name):
+        self.deleted.append(name)
+
+
+def test_delete_events_requires_yes(json_mode, monkeypatch, capsys, local_cfg):
+    storage = DeleteStorage()
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: storage)
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_delete(local_cfg, backup_name="b1")
+    assert exc.value.code == 2
+    payloads = events(capsys)
+    assert payloads[-1]["event"] == "error"
+    assert payloads[-1]["exit_code"] == 2
+    assert storage.deleted == []
+
+
+def test_delete_events_reports_result(json_mode, monkeypatch, capsys, local_cfg):
+    storage = DeleteStorage()
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: storage)
+    ts.cmd_delete(local_cfg, backup_name="b1", yes=True)
+    payloads = events(capsys)
+    assert [p["event"] for p in payloads] == ["start", "result"]
+    assert payloads[0]["command"] == "delete"
+    assert payloads[0]["target"] == "b1"
+    assert payloads[1]["deleted"] is True
+    assert payloads[1]["name"] == "b1"
+    assert storage.deleted == ["b1"]
+
+
+def test_delete_events_rejects_unsafe_name(json_mode, monkeypatch, capsys, local_cfg):
+    storage = DeleteStorage()
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: storage)
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_delete(local_cfg, backup_name="..", yes=True)
+    assert exc.value.code == 2
+    assert events(capsys)[-1]["event"] == "error"
+    assert storage.deleted == []
+
+
+def test_delete_human_yes_skips_prompt(local_cfg, monkeypatch):
+    storage = DeleteStorage()
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: storage)
+    monkeypatch.setattr(
+        ts,
+        "Confirm",
+        types.SimpleNamespace(ask=lambda *a, **k: (_ for _ in ()).throw(AssertionError)),
+    )
+    ts.cmd_delete(local_cfg, backup_name="b1", yes=True)
+    assert storage.deleted == ["b1"]

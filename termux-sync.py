@@ -183,7 +183,7 @@ ISSUES_URL = "https://github.com/djunekz/termux-sync/issues"
 # stdout without filtering. The protocol is documented in docs/json-events.md.
 JSON_EVENTS      = False
 EVENT_PROTOCOL   = 1
-EVENT_COMMANDS   = ("list", "logs", "backup")
+EVENT_COMMANDS   = ("list", "logs", "backup", "delete")
 
 _ESCAPE_SEQUENCE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"      # OSC … BEL / ST
@@ -253,6 +253,27 @@ def emit(event: str, **fields):
             # Best effort: without a fileno() the stream is already unreachable,
             # and the human output on stderr still reports the real outcome.
             pass
+
+
+def _require_yes(command: str, yes: bool) -> None:
+    if yes:
+        return
+    emit("error",
+         message=f"{command} needs --yes with --json-events.",
+         hint="Re-run with --yes after checking the target.",
+         exit_code=2)
+    sys.exit(2)
+
+
+def _op_start(command: str, target: str = "", name: str = "", storage: str = "") -> None:
+    emit("start", command=clean_text(command, 40), target=clean_text(target, 200),
+         name=clean_text(name, 200), storage=clean_text(storage, 40))
+
+
+def _emit_log(level: str, message: str) -> None:
+    log("WARNING" if level == "WARN" else level, message)
+    if JSON_EVENTS:
+        emit("log", level=level, message=clean_text(message, 2000))
 
 
 def emit_stage(stage_id: str, label: str, state: str, index: int = 0, total: int = 0):
@@ -1990,7 +2011,36 @@ def cmd_list(cfg: dict):
         console.print()
 
 
+def _cmd_delete_events(cfg: dict, backup_name: str, yes: bool) -> None:
+    _require_yes("delete", yes)
+
+    if not str(backup_name or "").strip():
+        emit("error",
+             message="delete needs a backup name.",
+             hint="Pass --name with a backup from the list.",
+             exit_code=2)
+        sys.exit(2)
+
+    name = _clean_backup_name(backup_name)
+    if not name:
+        emit("error",
+             message="Invalid backup name.",
+             hint="Use a plain backup name without path separators.",
+             name=clean_text(backup_name, 200),
+             exit_code=2)
+        sys.exit(2)
+
+    storage_name = str(cfg.get("storage") or "")
+    _op_start("delete", target=name, name=name, storage=storage_name)
+    get_storage(cfg).delete_backup(name)
+    emit("result", ok=True, command="delete", name=clean_text(name, 200),
+         storage=clean_text(storage_name, 40), deleted=True)
+
+
 def cmd_delete(cfg: dict, backup_name: str = "", yes: bool = False):
+    if JSON_EVENTS:
+        return _cmd_delete_events(cfg, backup_name, yes)
+
     print_section("DELETE BACKUP", f"Storage: {cfg['storage'].upper()}")
 
     storage = get_storage(cfg)
@@ -2020,7 +2070,9 @@ def cmd_delete(cfg: dict, backup_name: str = "", yes: bool = False):
     backup_name = cleaned_name
 
     console.print(f"\n  [bold red]Backup to be deleted:[/bold red] [white]{escape(backup_name)}[/white]")
-    if not Confirm.ask("  [bold red]Are you sure? This cannot be undone.[/bold red]", default=False):
+    if not yes and not Confirm.ask(
+        "  [bold red]Are you sure? This cannot be undone.[/bold red]", default=False
+    ):
         console.print("  [dim]Cancelled.[/dim]")
         return
 
