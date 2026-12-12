@@ -2446,6 +2446,7 @@ def _cmd_clear_logs_events(yes: bool) -> None:
     freed = LOG_FILE.stat().st_size
     LOG_FILE.write_text("")
     emit("result", ok=True, command="clear-logs", freed=freed, missing=False)
+    log("INFO", "Log file cleared by user")
 
 
 def cmd_clear_logs(yes: bool = False):
@@ -2466,10 +2467,7 @@ def cmd_clear_logs(yes: bool = False):
         return
 
     LOG_FILE.write_text("")
-    if not yes:
-        # An interactive clear records who asked. A scripted --yes run leaves the
-        # file empty, where "cleared by user" would be misleading.
-        log("INFO", "Log file cleared by user")
+    log("INFO", "Log file cleared by user")
     console.print("\n  [bold green]✓ Log file cleared.[/bold green]\n")
 
 

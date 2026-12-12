@@ -129,7 +129,9 @@ def test_clear_logs_events_reports_freed_size(json_mode, config_home, capsys):
     assert [p["event"] for p in payloads] == ["start", "result"]
     assert payloads[1]["freed"] == 2048
     assert payloads[1]["missing"] is False
-    assert ts.LOG_FILE.read_text() == ""
+    remaining = ts.LOG_FILE.read_text()
+    assert "x" * 2048 not in remaining
+    assert "Log file cleared by user" in remaining
 
 
 def test_clear_logs_events_missing_file(json_mode, config_home, capsys):
@@ -140,14 +142,16 @@ def test_clear_logs_events_missing_file(json_mode, config_home, capsys):
 
 
 def test_clear_logs_human_yes_skips_prompt(config_home, monkeypatch):
-    ts.LOG_FILE.write_text("x")
+    ts.LOG_FILE.write_text("stale entry")
     monkeypatch.setattr(
         ts,
         "Confirm",
         types.SimpleNamespace(ask=lambda *a, **k: (_ for _ in ()).throw(AssertionError)),
     )
     ts.cmd_clear_logs(yes=True)
-    assert ts.LOG_FILE.read_text() == ""
+    remaining = ts.LOG_FILE.read_text()
+    assert "stale entry" not in remaining
+    assert "Log file cleared by user" in remaining
 
 
 def test_delete_human_yes_skips_prompt(local_cfg, monkeypatch):
