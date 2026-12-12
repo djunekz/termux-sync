@@ -1773,7 +1773,7 @@ def cmd_backup(cfg: dict, label: str = ""):
          verified=None, storage=str(cfg.get("storage", "")))
 
 
-def cmd_restore(cfg: dict, backup_name: str = ""):
+def cmd_restore(cfg: dict, backup_name: str = "", yes: bool = False):
     print_section("RESTORE", "Restoring your Termux environment from a backup")
 
     storage = get_storage(cfg)
@@ -1990,7 +1990,7 @@ def cmd_list(cfg: dict):
         console.print()
 
 
-def cmd_delete(cfg: dict, backup_name: str = ""):
+def cmd_delete(cfg: dict, backup_name: str = "", yes: bool = False):
     print_section("DELETE BACKUP", f"Storage: {cfg['storage'].upper()}")
 
     storage = get_storage(cfg)
@@ -2382,7 +2382,7 @@ def cmd_logs(lines: int = 40):
             console.print(f"  [dim]{safe}[/dim]")
 
 
-def cmd_clear_logs():
+def cmd_clear_logs(yes: bool = False):
     print_section("CLEAR LOGS", str(LOG_FILE))
     if not LOG_FILE.exists():
         console.print("  [dim]Log file does not exist — nothing to clear.[/dim]\n")
@@ -2532,7 +2532,7 @@ CACHE_TARGETS = [
 ]
 
 
-def cmd_clear_cache():
+def cmd_clear_cache(yes: bool = False):
     print_section("CLEAR CACHE", "Remove temporary and cached files")
 
     existing = []
@@ -2623,7 +2623,7 @@ def cmd_clear_cache():
     console.print(f"  [bold green]Done![/bold green] Freed approximately [bold]{human_size(cleared)}[/bold]\n")
 
 
-def cmd_export_config(output_path: str = ""):
+def cmd_export_config(output_path: str = "", yes: bool = False):
     print_section("EXPORT CONFIG", "Save configuration to a file")
 
     cfg = load_config()
@@ -2649,7 +2649,7 @@ def cmd_export_config(output_path: str = ""):
     log("INFO", f"Config exported to {out}")
 
 
-def cmd_import_config(input_path: str = ""):
+def cmd_import_config(input_path: str = "", yes: bool = False):
     print_section("IMPORT CONFIG", "Load configuration from a file")
 
     if not input_path:
@@ -2722,6 +2722,7 @@ OPTIONS = [
     ("-n, --name NAME",   "Backup name to restore / delete"),
     ("--lines N",         "Lines to show in logs (default 40)"),
     ("--debug",           "Show the full traceback if something fails"),
+    ("-y, --yes",         "Skip destructive confirmations"),
     ("-v, --version",     "Print version and exit"),
     ("-h, --help",        "Show this help"),
 ]
@@ -2806,6 +2807,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--name",  "-n", default="")
     parser.add_argument("--lines", default=40, type=int)
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--yes", action="store_true",
+                        help="skip confirmations for delete, clear-logs, clear-cache, import-config and export-config")
     parser.add_argument("--json-events", action="store_true",
                         help="emit machine-readable JSON lines on stdout (list, logs, backup)")
     parser.add_argument("--version", "-v", action="store_true")
@@ -2858,18 +2861,18 @@ def main(argv=None):
         handlers = {
             "setup":         lambda: cmd_setup(),
             "backup":        lambda: cmd_backup(cfg, label=args.label),
-            "restore":       lambda: cmd_restore(cfg, backup_name=args.name),
+            "restore":       lambda: cmd_restore(cfg, backup_name=args.name, yes=args.yes),
             "list":          lambda: cmd_list(cfg),
-            "delete":        lambda: cmd_delete(cfg, backup_name=args.name),
+            "delete":        lambda: cmd_delete(cfg, backup_name=args.name, yes=args.yes),
             "schedule":      lambda: cmd_schedule(),
             "daemon":        lambda: cmd_daemon(cfg),
             "status":        lambda: cmd_status(cfg),
             "logs":          lambda: cmd_logs(args.lines),
-            "clear-logs":    lambda: cmd_clear_logs(),
+            "clear-logs":    lambda: cmd_clear_logs(yes=args.yes),
             "check":         lambda: cmd_check(args.target or ""),
-            "clear-cache":   lambda: cmd_clear_cache(),
-            "export-config": lambda: cmd_export_config(args.target or ""),
-            "import-config": lambda: cmd_import_config(args.target or ""),
+            "clear-cache":   lambda: cmd_clear_cache(yes=args.yes),
+            "export-config": lambda: cmd_export_config(args.target or "", yes=args.yes),
+            "import-config": lambda: cmd_import_config(args.target or "", yes=args.yes),
         }
         handlers[args.command]()
     except KeyboardInterrupt:

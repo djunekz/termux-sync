@@ -11,6 +11,14 @@ def isolated_tmpdir(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def json_mode(monkeypatch):
+    from rich.console import Console
+
+    monkeypatch.setattr(ts, "JSON_EVENTS", True)
+    monkeypatch.setattr(ts, "console", Console(stderr=True))
+
+
+@pytest.fixture
 def config_home(tmp_path, monkeypatch):
     monkeypatch.setattr(ts, "CONFIG_DIR", tmp_path)
     monkeypatch.setattr(ts, "CONFIG_FILE", tmp_path / "config.json")
