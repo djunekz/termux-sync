@@ -282,12 +282,14 @@ archives are not local yet] → `verify` → `extract:*` → `packages` → `cle
 | `packages`      | Packages | 28     |
 | `cleanup`       | Cleanup  | 5      |
 
-Every stage in the table is announced. A stage that will not run, such as
-`download` when archives are already present or an `extract:*` key missing from
-the manifest, is emitted with `state: "skipped"`. Consumers remove skipped
-stages and normalize the remaining weights; the TUI already does this, so
-omitting a stage would leave its prebuilt entry pending forever. `index` and
-`total` refer to the full table.
+Every stage in the table is announced. A stage that will not run, such as an
+`extract:*` key missing from the manifest, or `download` when the manifest
+fallback already fetched the archives, is emitted with `state: "skipped"`.
+Restore still copies local archives into the temporary restore directory, so
+`download` runs in the normal local path. Consumers remove skipped stages and
+normalize the remaining weights; the TUI already does this, so omitting a
+stage would leave its prebuilt entry pending forever. `index` and `total`
+refer to the full table.
 
 `extract:<key>` is emitted for each extractable manifest key. The TUI restore
 spec's table lists `home` and `usr_etc`; its parser appends unknown stage ids,
