@@ -71,6 +71,49 @@ def test_delete_events_rejects_unsafe_name(json_mode, monkeypatch, capsys, local
     assert storage.deleted == []
 
 
+def test_delete_events_rejects_path_shaped_name(json_mode, monkeypatch, capsys, local_cfg):
+    storage = DeleteStorage()
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: storage)
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_delete(local_cfg, backup_name="../b1", yes=True)
+    assert exc.value.code == 2
+    assert events(capsys)[-1]["event"] == "error"
+    assert storage.deleted == []
+
+
+def test_delete_events_rejects_empty_name(json_mode, monkeypatch, capsys, local_cfg):
+    storage = DeleteStorage()
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: storage)
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_delete(local_cfg, backup_name="", yes=True)
+    assert exc.value.code == 2
+    assert events(capsys)[-1]["event"] == "error"
+    assert storage.deleted == []
+
+
+def test_delete_events_accepts_padded_name(json_mode, monkeypatch, capsys, local_cfg):
+    storage = DeleteStorage()
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: storage)
+    ts.cmd_delete(local_cfg, backup_name=" b1 ", yes=True)
+    assert events(capsys)[0]["target"] == "b1"
+    assert storage.deleted == ["b1"]
+
+
+def test_delete_events_via_main_emits_start_and_result(
+    json_mode, config_home, monkeypatch, capsys
+):
+    storage = DeleteStorage()
+    monkeypatch.setattr(ts, "get_storage", lambda cfg: storage)
+    ts.main(["delete", "--json-events", "--name", "b1", "--yes"])
+    payloads = events(capsys)
+    assert [p["event"] for p in payloads] == ["start", "result"]
+    assert payloads[0]["command"] == "delete"
+    assert payloads[0]["target"] == "b1"
+    assert payloads[1]["deleted"] is True
+    assert payloads[1]["name"] == "b1"
+    assert storage.deleted == ["b1"]
+
+
 def test_delete_human_yes_skips_prompt(local_cfg, monkeypatch):
     storage = DeleteStorage()
     monkeypatch.setattr(ts, "get_storage", lambda cfg: storage)

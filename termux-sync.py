@@ -2014,19 +2014,20 @@ def cmd_list(cfg: dict):
 def _cmd_delete_events(cfg: dict, backup_name: str, yes: bool) -> None:
     _require_yes("delete", yes)
 
-    if not str(backup_name or "").strip():
+    raw = str(backup_name or "").strip()
+    if not raw:
         emit("error",
              message="delete needs a backup name.",
              hint="Pass --name with a backup from the list.",
              exit_code=2)
         sys.exit(2)
 
-    name = _clean_backup_name(backup_name)
-    if not name:
+    name = _clean_backup_name(raw)
+    if not name or name != raw:
         emit("error",
              message="Invalid backup name.",
              hint="Use a plain backup name without path separators.",
-             name=clean_text(backup_name, 200),
+             name=clean_text(raw, 200),
              exit_code=2)
         sys.exit(2)
 
