@@ -3,7 +3,21 @@ import json
 import pathlib
 import urllib.request
 
+import pytest
+
 import termux_sync as ts
+
+
+def events(capsys):
+    out = capsys.readouterr().out
+    return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+
+def run_backup(local_cfg, label=""):
+    ts.cmd_backup(local_cfg, label=label)
+    backups = ts.LocalStorage(local_cfg).list_backups()
+    assert backups
+    return backups[0]
 
 
 def test_read_confirm_accepts_only_restore_and_cancel(monkeypatch):
@@ -152,3 +166,128 @@ def test_make_progress_reports_unit(json_mode, capsys):
         progress.advance(task, 1)
     payloads = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert all(p.get("unit") == "items" for p in payloads if p["event"] == "progress")
+
+
+def test_restore_events_plans_then_restores(termux_tree, local_cfg, json_mode, monkeypatch, capsys):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    (termux_tree / "home" / ".bashrc").write_text("tampered\n")
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"RESTORE"}\n'))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    payloads = events(capsys)
+    kinds = [p["event"] for p in payloads]
+    assert kinds.index("plan") < kinds.index("verify") < kinds.index("result")
+    plan = payloads[kinds.index("plan")]
+    assert plan["name"] == backup["name"]
+    assert plan["checksums"] == "pending"
+    assert plan["archives"]
+    result = payloads[-1]
+    assert result["ok"] is True
+    assert result["restart_required"] is True
+    assert (termux_tree / "home" / ".bashrc").read_text() == "alias ll='ls -l'\n"
+
+
+def test_restore_events_decline_removes_temp(termux_tree, local_cfg, json_mode, monkeypatch, capsys):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    (termux_tree / "home" / ".bashrc").write_text("tampered\n")
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"CANCEL"}\n'))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    payloads = events(capsys)
+    assert payloads[-1] == {"v": 1, "event": "cancelled", "reason": "declined"}
+    assert (termux_tree / "home" / ".bashrc").read_text() == "tampered\n"
+    assert not (ts._tmp_root() / f"restore_{backup['name']}").exists()
+
+
+def test_restore_events_checksum_failure_blocks_extraction(termux_tree, local_cfg, json_mode, monkeypatch, capsys):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    archive = ts.LocalStorage(local_cfg).root / backup["name"] / backup["files"]["usr_etc"]["archive"]
+    archive.write_bytes(b"corrupted")
+    (termux_tree / "home" / ".bashrc").write_text("tampered\n")
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"RESTORE"}\n'))
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    assert exc.value.code == 1
+    payloads = events(capsys)
+    assert any(p["event"] == "verify" and p["state"] == "failed" for p in payloads)
+    assert payloads[-1]["event"] == "error"
+    assert (termux_tree / "home" / ".bashrc").read_text() == "tampered\n"
+
+
+def test_restore_events_requires_name(json_mode, local_cfg, capsys):
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_restore(local_cfg)
+    assert exc.value.code == 2
+    assert events(capsys)[-1]["exit_code"] == 2
+
+
+def test_restore_events_rejects_yes(json_mode, local_cfg, capsys):
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_restore(local_cfg, backup_name="b1", yes=True)
+    assert exc.value.code == 2
+
+
+def test_restore_events_diff_unavailable(termux_tree, local_cfg, json_mode, monkeypatch, capsys):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    monkeypatch.setattr(ts, "get_installed_packages", lambda: [])
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"CANCEL"}\n'))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    plan = [p for p in events(capsys) if p["event"] == "plan"][0]
+    assert plan["diff_available"] is False
+    assert "to_install" not in plan
+
+
+def test_restore_events_chunks_packages(termux_tree, local_cfg, json_mode, monkeypatch, capsys):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    manifest_path = ts.LocalStorage(local_cfg).root / backup["name"] / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["packages"] = [f"pkg-{i:04d}" for i in range(1201)]
+    manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(ts, "get_installed_packages", lambda: ["pkg-0000"])
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"CANCEL"}\n'))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    payloads = events(capsys)
+    chunks = [p for p in payloads if p["event"] == "package_diff"]
+    assert sorted({(p["category"], p["part"]) for p in chunks}) == [
+        ("already_installed", 1), ("to_install", 1),
+        ("to_install", 2), ("to_install", 3),
+    ]
+
+
+def test_restore_events_empty_manifest(termux_tree, local_cfg, json_mode, monkeypatch, capsys):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    manifest_path = ts.LocalStorage(local_cfg).root / backup["name"] / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["files"] = {}
+    manifest["packages"] = []
+    manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"RESTORE"}\n'))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    payloads = events(capsys)
+    plan = [p for p in payloads if p["event"] == "plan"][0]
+    assert plan["packages"] == 0
+    assert plan["archives"] == []
+    assert payloads[-1]["ok"] is True
+    assert payloads[-1]["archives"] == 0
+
+
+def test_restore_events_missing_backup(termux_tree, local_cfg, json_mode, monkeypatch, capsys):
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_restore(local_cfg, backup_name="nope")
+    assert exc.value.code == 1
+    assert events(capsys)[-1]["event"] == "error"
+    assert not (ts._tmp_root() / "restore_nope").exists()
+
+
+def test_restore_interrupt_after_extraction_is_error(json_mode, config_home, monkeypatch, capsys):
+    monkeypatch.setattr(ts, "_RESTORE_PHASE", "protected")
+    monkeypatch.setattr(ts, "load_config", lambda: dict(ts.DEFAULT_CONFIG))
+    monkeypatch.setattr(ts, "cmd_restore", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(SystemExit) as exc:
+        ts.main(["restore", "--name", "b1"])
+    assert exc.value.code == 1
+    assert events(capsys)[-1]["event"] == "error"

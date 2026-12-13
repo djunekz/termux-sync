@@ -183,8 +183,8 @@ ISSUES_URL = "https://github.com/djunekz/termux-sync/issues"
 # stdout without filtering. The protocol is documented in docs/json-events.md.
 JSON_EVENTS      = False
 EVENT_PROTOCOL   = 1
-EVENT_COMMANDS   = ("list", "logs", "backup", "delete", "clear-logs", "clear-cache",
-                    "import-config")
+EVENT_COMMANDS   = ("list", "logs", "backup", "restore", "delete", "clear-logs",
+                    "clear-cache", "import-config")
 
 _ESCAPE_SEQUENCE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"      # OSC … BEL / ST
@@ -205,6 +205,7 @@ _BIDI_CHARS    = re.compile("[\u202a-\u202e\u2066-\u2069]")
 _RICH_MARKUP   = re.compile(r"\[/?[A-Za-z][^\[\]]{0,60}\]")
 
 _EVENT_STAGE = {"id": ""}
+_RESTORE_PHASE: Optional[str] = None
 _CONFIG_SECRETS: list[str] = []
 
 
@@ -722,7 +723,8 @@ def install_packages(pkg_list: list[str], console: Console) -> list[str]:
         return []
     failed: list[str] = []
     total = len(pkg_list)
-    with make_progress(transient=True, percent=True) as progress:
+    with make_progress(transient=True, percent=True,
+                       unit="packages" if JSON_EVENTS else None) as progress:
         task = progress.add_task("[cyan]Installing…", total=total)
         for i, pkg in enumerate(pkg_list, 1):
             progress.update(task, description=f"[cyan]{i}/{total}  {escape(pkg)}")
@@ -1915,7 +1917,293 @@ def cmd_backup(cfg: dict, label: str = ""):
          verified=None, storage=str(cfg.get("storage", "")))
 
 
+_RESTORE_STAGES = (
+    ("metadata", "Metadata"),
+    ("download", "Download"),
+    ("verify", "Verify"),
+    ("extract:home", "Home"),
+    ("extract:usr_etc", "Config"),
+    ("extract:usr_lib", "Libs"),
+    ("packages", "Packages"),
+    ("cleanup", "Cleanup"),
+)
+_RESTORE_STAGE_TOTAL = len(_RESTORE_STAGES)
+_EXTRACT_KEYS = (("home", "Home"), ("usr_etc", "Config"), ("usr_lib", "Libs"))
+
+
+def _restore_stage(stage_id: str, state: str) -> None:
+    for index, (sid, label) in enumerate(_RESTORE_STAGES, 1):
+        if sid == stage_id:
+            emit_stage(sid, label, state, index, _RESTORE_STAGE_TOTAL)
+            return
+
+
+def _restore_download(storage, name: str, tmp_dir: Path) -> Optional[Exception]:
+    """Run the download stage. Returns the failure instead of raising it."""
+    _restore_stage("download", "start")
+    try:
+        storage.download(name, tmp_dir, make_progress(unit="bytes"))
+    except Exception as exc:
+        _restore_stage("download", "failed")
+        return exc
+    _restore_stage("download", "complete")
+    return None
+
+
+def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
+    global _RESTORE_PHASE
+
+    if yes:
+        emit("error",
+             message="restore does not accept --yes with --json-events.",
+             hint="Confirm the plan by typing RESTORE instead.",
+             exit_code=2)
+        sys.exit(2)
+
+    raw = str(backup_name or "").strip()
+    if not raw:
+        emit("error",
+             message="restore needs a backup name.",
+             hint="Pass --name with a backup from the list.",
+             exit_code=2)
+        sys.exit(2)
+    if _clean_backup_name(raw) != raw:
+        emit("error",
+             message="Invalid backup name.",
+             hint="Use a plain backup name without path separators.",
+             name=clean_text(raw, 200),
+             exit_code=2)
+        sys.exit(2)
+    name = raw
+
+    started = time.monotonic()
+    storage_name = str(cfg.get("storage") or "")
+    tmp_dir = _tmp_root() / f"restore_{name}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    cleaned = False
+    try:
+        _op_start("restore", target=name, name=name, storage=storage_name)
+        _RESTORE_PHASE = "metadata"
+
+        _restore_stage("metadata", "start")
+        storage = get_storage(cfg)
+        fetch = getattr(storage, "fetch_manifest", None)
+        manifest = fetch(name) if fetch else None
+        fallback = manifest is None
+        if fallback:
+            _emit_log("WARN",
+                      f"Could not fetch the manifest for {name} without the backup; "
+                      "downloading it first.")
+            failure = _restore_download(storage, name, tmp_dir)
+            if failure is not None:
+                _restore_stage("metadata", "failed")
+                _, message, hint = _explain(failure)
+                emit("error", message=clean_note(message), hint=clean_note(hint),
+                     exit_code=1)
+                sys.exit(1)
+            try:
+                manifest = read_manifest(tmp_dir)
+            except (OSError, ValueError):
+                manifest = None
+        if not _manifest_shape_ok(manifest):
+            _restore_stage("metadata", "failed")
+            emit("error",
+                 message="The backup manifest is missing or invalid.",
+                 hint="The backup may be corrupted or tampered with; create a new one.",
+                 exit_code=1)
+            sys.exit(1)
+        _restore_stage("metadata", "complete")
+
+        installed = get_installed_packages()
+        backup_pkgs = [clean_text(p, 200) for p in manifest.get("packages", [])
+                       if isinstance(p, str)]
+        diff_available = bool(installed)
+        to_install: list[str] = []
+        already_installed: list[str] = []
+        device_only: list[str] = []
+        if diff_available:
+            backup_set = set(backup_pkgs)
+            installed_set = set(installed)
+            to_install = sorted(backup_set - installed_set)
+            already_installed = sorted(backup_set & installed_set)
+            device_only = sorted(installed_set - backup_set)
+
+        files = manifest.get("files", {})
+        plan = {
+            "name": clean_text(name, 200),
+            "date": clean_text(_backup_date(manifest, 19), 40),
+            "label": clean_text(_backup_label(manifest), 200),
+            "storage": clean_text(storage_name, 40),
+            "versions": {
+                "backup": clean_text(manifest.get("version") or "", 40),
+                "current": clean_text(VERSION, 40),
+            },
+            "packages": len(backup_pkgs),
+            "diff_available": diff_available,
+            "archives": [clean_text(info["archive"], 200) for info in files.values()],
+            "size": _backup_size(manifest),
+            "checksums": "pending",
+        }
+        if diff_available:
+            plan.update(to_install=len(to_install),
+                        already_installed=len(already_installed),
+                        device_only=len(device_only))
+        emit("plan", **plan)
+
+        for category, names in (("to_install", to_install),
+                                ("already_installed", already_installed),
+                                ("device_only", device_only)):
+            if not names:
+                continue
+            chunks = _chunk_names(names)
+            for part, chunk in enumerate(chunks, 1):
+                emit("package_diff", category=category, part=part, parts=len(chunks),
+                     packages=[clean_text(p, 200) for p in chunk])
+
+        sys.stderr.write("Type RESTORE to continue: ")
+        sys.stderr.flush()
+        if _read_confirm() != "RESTORE":
+            emit("cancelled", reason="declined")
+            return
+
+        if fallback:
+            # The fallback already downloaded the archives before the plan.
+            _restore_stage("download", "skipped")
+        else:
+            failure = _restore_download(storage, name, tmp_dir)
+            if failure is not None:
+                _, message, hint = _explain(failure)
+                emit("error", message=clean_note(message), hint=clean_note(hint),
+                     exit_code=1)
+                sys.exit(1)
+
+        _restore_stage("verify", "start")
+        all_ok = True
+        with make_progress(unit="items") as progress:
+            task = progress.add_task("Verifying archives…", total=len(files))
+            for info in files.values():
+                archive_name = info["archive"]
+                if _clean_backup_name(archive_name) != archive_name:
+                    all_ok = False
+                    emit("verify", state="failed",
+                         details=clean_text(f"{archive_name} unsafe archive name", 300))
+                    progress.advance(task)
+                    continue
+                archive = tmp_dir / archive_name
+                if not archive.exists():
+                    all_ok = False
+                    emit("verify", state="failed",
+                         details=clean_text(f"{archive_name} missing", 300))
+                    progress.advance(task)
+                    continue
+                digest = sha256(archive)
+                expected = info.get("checksum")
+                ok = bool(expected) and digest == expected
+                all_ok = all_ok and ok
+                emit("verify", state="ok" if ok else "failed",
+                     details=clean_text(f"{archive_name} {digest[:12]}", 300))
+                progress.advance(task)
+        if not all_ok:
+            _restore_stage("verify", "failed")
+            emit("error",
+                 message="Checksum verification failed; nothing was extracted.",
+                 hint="The backup is corrupted or was modified; create a new one.",
+                 exit_code=1)
+            sys.exit(1)
+        _restore_stage("verify", "complete")
+
+        # From here on files may be overwritten: an interrupt is no longer a
+        # clean cancel.
+        _RESTORE_PHASE = "protected"
+        archives_failed: list[str] = []
+        archives_ok = 0
+        allowed_roots = {}
+        expected_tops = {}
+        for item_key, _label, item_root in BACKUP_ITEMS:
+            if item_root is not None:
+                allowed_roots[item_key] = Path(item_root).resolve().parent
+                expected_tops[item_key] = Path(item_root).resolve().name
+
+        for key, label in _EXTRACT_KEYS:
+            stage_id = f"extract:{key}"
+            info = files.get(key)
+            if not isinstance(info, dict):
+                _restore_stage(stage_id, "skipped")
+                continue
+            _restore_stage(stage_id, "start")
+            archive_name = info.get("archive", "")
+            src_dir = allowed_roots.get(key)
+            if _clean_backup_name(archive_name) != archive_name or src_dir is None:
+                archives_failed.append(str(archive_name))
+                _restore_stage(stage_id, "failed")
+                _emit_log("WARN", f"Refused unsafe restore target for {key}: {archive_name!r}")
+                continue
+            try:
+                with make_progress(unit="items") as progress:
+                    task = progress.add_task(f"[cyan]{label}", total=None)
+
+                    def on_member(done, total, task=task, progress=progress):
+                        progress.update(task, total=total, completed=done)
+
+                    extract_archive(
+                        tmp_dir / archive_name, src_dir, archive_name, progress,
+                        expected_top=expected_tops.get(key),
+                        on_member=_throttled(on_member),
+                    )
+            except Exception as exc:
+                archives_failed.append(str(archive_name))
+                _restore_stage(stage_id, "failed")
+                _emit_log("WARN", f"Failed to extract {archive_name}: {exc}")
+                continue
+            archives_ok += 1
+            _restore_stage(stage_id, "complete")
+
+        # Keys outside the known items are never extracted, but they still
+        # count against the result so a tampered manifest cannot look clean.
+        for key, info in files.items():
+            if key in allowed_roots or not isinstance(info, dict):
+                continue
+            archives_failed.append(str(info.get("archive", key)))
+            _emit_log("WARN", f"Refused unknown manifest key: {key!r}")
+
+        _restore_stage("packages", "start")
+        packages_failed = install_packages(backup_pkgs, console)
+        _restore_stage("packages", "failed" if packages_failed else "complete")
+
+        _restore_stage("cleanup", "start")
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        cleaned = True
+        _restore_stage("cleanup", "complete")
+
+        _RESTORE_PHASE = None
+        emit("result",
+             ok=True,
+             name=clean_text(name, 200),
+             size=_backup_size(manifest),
+             verified=True,
+             packages=len(backup_pkgs),
+             packages_installed=len(backup_pkgs) - len(packages_failed),
+             packages_failed=[clean_text(p, 200) for p in packages_failed],
+             archives=archives_ok,
+             archives_failed=[clean_text(a, 200) for a in archives_failed],
+             warnings=bool(archives_failed or packages_failed),
+             restart_required=True,
+             duration_ms=int((time.monotonic() - started) * 1000))
+    except KeyboardInterrupt:
+        # Keep the phase so main can report an interrupt honestly.
+        raise
+    except BaseException:
+        _RESTORE_PHASE = None
+        raise
+    finally:
+        if not cleaned:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def cmd_restore(cfg: dict, backup_name: str = "", yes: bool = False):
+    if JSON_EVENTS:
+        return _cmd_restore_events(cfg, backup_name, yes)
+
     print_section("RESTORE", "Restoring your Termux environment from a backup")
 
     storage = get_storage(cfg)
@@ -3171,7 +3459,13 @@ def main(argv=None):
         }
         handlers[args.command]()
     except KeyboardInterrupt:
-        emit("cancelled", reason="interrupted")
+        if JSON_EVENTS and _RESTORE_PHASE == "protected":
+            emit("error",
+                 message="Restore interrupted after extraction started; the environment may be partial.",
+                 hint="Check the restore result and rerun if needed.",
+                 exit_code=1)
+            sys.exit(1)
+        emit("cancelled", reason="user" if _RESTORE_PHASE else "interrupted")
         _abort()
     except Exception as exc:
         if JSON_EVENTS:
