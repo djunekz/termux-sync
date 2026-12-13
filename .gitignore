@@ -26,3 +26,6 @@ htmlcov/
 
 *.tar.gz
 *.part[0-9]*
+
+# local TUI checkout
+tui/
