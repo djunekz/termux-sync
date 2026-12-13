@@ -296,7 +296,7 @@ def _read_confirm(max_bytes: int = 4096) -> Optional[str]:
         line = sys.stdin.readline(max_bytes + 1)
     except (OSError, ValueError):
         return None
-    if not line or len(line) > max_bytes:
+    if not line or len(line.encode("utf-8")) > max_bytes:
         return None
     try:
         payload = json.loads(line)
@@ -334,13 +334,14 @@ def _throttled(callback: Callable[[int, int], None], *, step: int = 100,
                clock: Callable[[], float] = time.monotonic) -> Callable[[int, int], None]:
     """Wrap a (done, total) callback so it fires at most once per step or interval.
 
-    The final call is always forwarded so the consumer sees completion."""
+    The final call is always forwarded so the consumer sees completion. A
+    non-positive step disables step-based forwarding instead of raising."""
     last = clock()
 
     def forward(done: int, total: int):
         nonlocal last
         now = clock()
-        if done == total or done % step == 0 or now - last >= interval:
+        if done == total or (step > 0 and done % step == 0) or now - last >= interval:
             last = now
             callback(done, total)
 
@@ -389,7 +390,7 @@ class _EventProgress:
              stage=_EVENT_STAGE["id"] or "work",
              current=int(task.get("completed") or 0),
              total=task.get("total"),
-             unit=self.unit,
+             unit=clean_text(self.unit, 40) if self.unit else None,
              detail=clean_text(detail, 200) if detail else None)
 
 
@@ -1462,7 +1463,7 @@ class GitHubStorage:
         if not release:
             return None
         asset = next(
-            (a for a in release.get("assets", []) if a.get("name") == "manifest.json"), None
+            (a for a in (release.get("assets") or []) if a.get("name") == "manifest.json"), None
         )
         if not asset:
             return None

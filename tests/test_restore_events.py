@@ -1,6 +1,7 @@
 import io
 import json
 import pathlib
+import urllib.request
 
 import termux_sync as ts
 
@@ -13,6 +14,18 @@ def test_read_confirm_accepts_only_restore_and_cancel(monkeypatch):
     monkeypatch.setattr(ts.sys, "stdin", io.StringIO(""))
     assert ts._read_confirm() is None
     monkeypatch.setattr(ts.sys, "stdin", io.StringIO("{" + "x" * 5000 + "}\n"))
+    assert ts._read_confirm() is None
+
+
+def test_read_confirm_accepts_cancel(monkeypatch):
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('  {"confirm": " CANCEL "}  \n'))
+    assert ts._read_confirm() == "CANCEL"
+
+
+def test_read_confirm_limits_utf8_bytes(monkeypatch):
+    line = '{"confirm":"RESTORE","note":"' + "é" * 3000 + '"}\n'
+    assert len(line) < 4096 < len(line.encode("utf-8"))
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO(line))
     assert ts._read_confirm() is None
 
 
@@ -65,6 +78,71 @@ def test_fetch_manifest_local(local_cfg, tmp_path):
     ts.write_manifest(folder, {"name": "b1", "date": "2026-01-01T00:00:00"})
     assert ts.LocalStorage(local_cfg).fetch_manifest("b1")["name"] == "b1"
     assert ts.LocalStorage(local_cfg).fetch_manifest("missing") is None
+
+
+def test_fetch_manifest_gdrive(local_cfg, monkeypatch):
+    monkeypatch.setattr(ts.shutil, "which", lambda name: "/usr/bin/rclone")
+    calls = []
+
+    class Result:
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return Result('{"name": "b1"}')
+
+    monkeypatch.setattr(ts.subprocess, "run", fake_run)
+    storage = ts.GDriveStorage(dict(local_cfg, storage="gdrive"))
+    assert storage.fetch_manifest("b1")["name"] == "b1"
+    assert calls == [["rclone", "cat", "termux-sync-gdrive:/b1/manifest.json"]]
+
+    def failing(cmd, **kwargs):
+        raise ts.subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(ts.subprocess, "run", failing)
+    assert storage.fetch_manifest("b1") is None
+    assert storage.fetch_manifest("../etc") is None
+
+
+def test_fetch_manifest_github(local_cfg, monkeypatch):
+    storage = ts.GitHubStorage(
+        dict(local_cfg, storage="github", github_token="t", github_repo="a/b")
+    )
+    release = {"assets": [{"id": 7, "name": "manifest.json"}, {"id": 8, "name": "home.tar.gz"}]}
+    monkeypatch.setattr(storage, "_get_release_by_tag", lambda tag: release)
+    seen = []
+
+    class Response:
+        def __init__(self, body):
+            self._buffer = io.BytesIO(body)
+
+        def read(self, size=-1):
+            return self._buffer.read(size)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(request, timeout=None):
+        seen.append(request.full_url)
+        return Response(json.dumps({"name": "b1"}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert storage.fetch_manifest("b1")["name"] == "b1"
+    assert seen == ["https://api.github.com/repos/a/b/releases/assets/7"]
+
+    def failing(request, timeout=None):
+        raise OSError("network down")
+
+    monkeypatch.setattr(urllib.request, "urlopen", failing)
+    assert storage.fetch_manifest("b1") is None
+    monkeypatch.setattr(storage, "_get_release_by_tag", lambda tag: {"assets": None})
+    assert storage.fetch_manifest("b1") is None
+    monkeypatch.setattr(storage, "_get_release_by_tag", lambda tag: None)
+    assert storage.fetch_manifest("b1") is None
 
 
 def test_make_progress_reports_unit(json_mode, capsys):
