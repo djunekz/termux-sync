@@ -205,7 +205,13 @@ _BIDI_CHARS    = re.compile("[\u202a-\u202e\u2066-\u2069]")
 _RICH_MARKUP   = re.compile(r"\[/?[A-Za-z][^\[\]]{0,60}\]")
 
 _EVENT_STAGE = {"id": ""}
-_RESTORE_PHASE: Optional[str] = None
+class _RestorePhase:
+    """Restore phase shared with main's interrupt handler."""
+
+    current: Optional[str] = None
+
+
+_RESTORE_PHASE = _RestorePhase()
 _CONFIG_SECRETS: list[str] = []
 
 
@@ -1962,7 +1968,6 @@ def _restore_download(storage, name: str, tmp_dir: Path) -> Optional[Exception]:
 
 
 def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
-    global _RESTORE_PHASE
 
     if yes:
         emit("error",
@@ -1994,7 +1999,7 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
     cleaned = False
     try:
         _op_start("restore", target=name, name=name, storage=storage_name)
-        _RESTORE_PHASE = "metadata"
+        _RESTORE_PHASE.current = "metadata"
 
         _restore_stage("metadata", "start")
         storage = get_storage(cfg)
@@ -2077,7 +2082,7 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
         sys.stderr.write("Type RESTORE to continue: ")
         sys.stderr.flush()
         if _read_confirm() != "RESTORE":
-            _RESTORE_PHASE = None
+            _RESTORE_PHASE.current = None
             emit("cancelled", reason="declined")
             return
 
@@ -2125,7 +2130,7 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
         _restore_stage("verify", "complete")
 
         # Files may be overwritten from here: an interrupt is no longer a clean cancel.
-        _RESTORE_PHASE = "protected"
+        _RESTORE_PHASE.current = "protected"
         archives_failed: list[str] = []
         archives_ok = 0
         allowed_roots = {}
@@ -2188,7 +2193,7 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
         cleaned = not tmp_dir.exists()
         _restore_stage("cleanup", "complete" if cleaned else "failed")
 
-        _RESTORE_PHASE = None
+        _RESTORE_PHASE.current = None
         emit("result",
              ok=True,
              name=clean_text(name, 200),
@@ -2206,7 +2211,7 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
         # Keep the phase so main can report an interrupt honestly.
         raise
     except BaseException:
-        _RESTORE_PHASE = None
+        _RESTORE_PHASE.current = None
         raise
     finally:
         if not cleaned:
@@ -2380,6 +2385,7 @@ def cmd_restore(cfg: dict, backup_name: str = "", yes: bool = False):
         padding=(0, 2),
     ))
     log("INFO", f"Restore completed from: {backup_name}")
+    return
 
 
 def cmd_list(cfg: dict):
@@ -2507,6 +2513,7 @@ def cmd_delete(cfg: dict, backup_name: str = "", yes: bool = False):
     except Exception as e:
         console.print(f"\n  [red]✗ Failed to delete backup: {escape(str(e))}[/red]\n")
         log("ERROR", f"Delete failed for {backup_name}: {e}")
+    return
 
 
 def cmd_setup():
@@ -2892,6 +2899,7 @@ def cmd_clear_logs(yes: bool = False):
     LOG_FILE.write_text("")
     log("INFO", "Log file cleared by user")
     console.print("\n  [bold green]✓ Log file cleared.[/bold green]\n")
+    return
 
 
 def dir_size(path: Path) -> int:
@@ -3162,6 +3170,7 @@ def cmd_clear_cache(yes: bool = False):
 
     console.print()
     console.print(f"  [bold green]Done![/bold green] Freed approximately [bold]{human_size(cleared)}[/bold]\n")
+    return
 
 
 def _read_config_export(src: Path) -> dict:
@@ -3284,6 +3293,7 @@ def cmd_import_config(input_path: str = "", yes: bool = False):
     save_config(existing)
     console.print(f"\n  [bold green]✓ Configuration imported from:[/bold green] [white]{src}[/white]\n")
     log("INFO", f"Config imported from {src}")
+    return
 
 
 # ───────────────────────── Command line ─────────────────────────
@@ -3473,14 +3483,14 @@ def main(argv=None):
         }
         handlers[args.command]()
     except KeyboardInterrupt:
-        if JSON_EVENTS and _RESTORE_PHASE == "protected":
+        if JSON_EVENTS and _RESTORE_PHASE.current == "protected":
             emit("error",
                  message=("Restore interrupted after extraction started; "
                           "the environment may be partial."),
                  hint="Check the restore result and rerun if needed.",
                  exit_code=1)
             sys.exit(1)
-        emit("cancelled", reason="user" if _RESTORE_PHASE else "interrupted")
+        emit("cancelled", reason="user" if _RESTORE_PHASE.current else "interrupted")
         _abort()
     except Exception as exc:
         if JSON_EVENTS:

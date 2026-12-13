@@ -342,7 +342,7 @@ def test_restore_events_missing_backup(termux_tree, local_cfg, json_mode, monkey
 
 
 def test_restore_interrupt_after_extraction_is_error(json_mode, config_home, monkeypatch, capsys):
-    monkeypatch.setattr(ts, "_RESTORE_PHASE", "protected")
+    monkeypatch.setattr(ts._RESTORE_PHASE, "current", "protected")
     monkeypatch.setattr(ts, "load_config", lambda: dict(ts.DEFAULT_CONFIG))
     monkeypatch.setattr(ts, "cmd_restore", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
     with pytest.raises(SystemExit) as exc:
@@ -519,7 +519,7 @@ def test_restore_events_partial_packages_warns(
 def test_restore_interrupt_before_extraction_is_user(
     json_mode, config_home, monkeypatch, capsys
 ):
-    monkeypatch.setattr(ts, "_RESTORE_PHASE", "metadata")
+    monkeypatch.setattr(ts._RESTORE_PHASE, "current", "metadata")
     monkeypatch.setattr(ts, "load_config", lambda: dict(ts.DEFAULT_CONFIG))
     monkeypatch.setattr(
         ts, "cmd_restore", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt())
@@ -533,7 +533,7 @@ def test_restore_interrupt_before_extraction_is_user(
 def test_interrupt_outside_restore_is_interrupted(
     json_mode, config_home, monkeypatch, capsys
 ):
-    monkeypatch.setattr(ts, "_RESTORE_PHASE", None)
+    monkeypatch.setattr(ts._RESTORE_PHASE, "current", None)
     monkeypatch.setattr(ts, "load_config", lambda: dict(ts.DEFAULT_CONFIG))
     monkeypatch.setattr(
         ts, "cmd_backup", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt())
