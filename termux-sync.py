@@ -3395,7 +3395,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-y", "--yes", action="store_true",
                         help="skip confirmations for delete, clear-logs, clear-cache, import-config and export-config")
     parser.add_argument("--json-events", action="store_true",
-                        help="emit machine-readable JSON lines on stdout (list, logs, backup)")
+                        help="emit machine-readable JSON lines on stdout "
+                             "(list, logs, backup, restore, delete, clear-logs, "
+                             "clear-cache, import-config)")
     parser.add_argument("--version", "-v", action="store_true")
     parser.add_argument("--help", "-h", action="store_true")
     return parser

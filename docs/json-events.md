@@ -10,15 +10,28 @@ The flag is additive. Without it, every command behaves exactly as before.
 
 ## Availability
 
-| Command  | `--json-events` |
-| -------- | --------------- |
-| `list`   | yes             |
-| `logs`   | yes             |
-| `backup` | yes             |
-| others   | not yet         |
+| Command         | `--json-events`      |
+| --------------- | -------------------- |
+| `list`          | yes                  |
+| `logs`          | yes                  |
+| `backup`        | yes                  |
+| `restore`       | yes                  |
+| `delete`        | yes, requires `--yes` |
+| `clear-logs`    | yes, requires `--yes` |
+| `clear-cache`   | yes, requires `--yes` |
+| `import-config` | yes, requires `--yes` |
+| `export-config` | no                   |
+| others          | not yet              |
 
-Using the flag with any other command exits with status `2` and a message on
-stderr. Nothing is written to stdout in that case.
+Using the flag with an unsupported command exits with status `2` and a message
+on stderr. Nothing is written to stdout in that case.
+
+The destructive commands (`delete`, `clear-logs`, `clear-cache`,
+`import-config`) refuse events mode without `--yes`: they emit an `error` event
+and exit `2` before changing anything. `restore` accepts the global `--yes`
+flag, but in events mode it refuses it, because the typed confirmation on
+stdin is the only gate. Commands where `--yes` means nothing accept and ignore
+it, so `logs --yes` still exits `0`.
 
 ## Envelope
 
@@ -38,16 +51,22 @@ unsupported protocol rather than guess.
 
 ### `start`
 
-The operation began. Emitted by `backup`.
+The operation began. Emitted by `backup`, `restore` and the destructive
+commands.
 
 ```json
-{"v":1,"event":"start","name":"termux_backup_20261210_041500","storage":"github"}
+{"v":1,"event":"start","command":"restore","target":"termux_backup_20261210_041500","name":"termux_backup_20261210_041500","storage":"github"}
 ```
 
-| Field     | Type   | Meaning                        |
-| --------- | ------ | ------------------------------ |
-| `name`    | string | Backup name.                   |
-| `storage` | string | `local`, `gdrive` or `github`. |
+| Field     | Type   | Meaning                                                        |
+| --------- | ------ | -------------------------------------------------------------- |
+| `name`    | string | Backup name, empty when the command has none.                  |
+| `storage` | string | `local`, `gdrive` or `github`, empty when unset.                |
+| `command` | string | Optional. Command name, for example `restore` or `delete`.     |
+| `target`  | string | Optional. Primary target, for example a backup name, a log path or a config path. |
+
+`command` and `target` are optional additions; consumers must tolerate their
+absence. Restore emits both `name` and `target` with the same backup name.
 
 ### `backup`
 
@@ -71,9 +90,90 @@ final `result`.
 An entry with an unsafe name is skipped, the same way the interactive list
 refuses to display it.
 
+### `plan`
+
+Restore only. Emitted after the manifest is read and before the confirmation
+gate. Checksums have not run yet.
+
+```json
+{"v":1,"event":"plan","name":"termux_backup_20261210_041500","date":"2026-12-10T04:15:00","label":"before-upgrade","storage":"local","versions":{"backup":"1.3.10","current":"1.3.11"},"packages":1947,"to_install":120,"already_installed":1827,"device_only":210,"diff_available":true,"archives":["home.tar.gz","usr_etc.tar.gz"],"size":23940169772,"checksums":"pending"}
+```
+
+| Field               | Type   | Meaning                                               |
+| ------------------- | ------ | ----------------------------------------------------- |
+| `name`              | string | Backup name.                                          |
+| `date`              | string | Manifest date.                                        |
+| `label`             | string | User label, empty when unset.                         |
+| `storage`           | string | `local`, `gdrive` or `github`.                        |
+| `versions`          | object | `backup` and `current` CLI versions.                  |
+| `packages`          | number | Packages recorded in the manifest.                    |
+| `to_install`        | number | Absent when the diff is unavailable.                  |
+| `already_installed` | number | Absent when the diff is unavailable.                  |
+| `device_only`       | number | Absent when the diff is unavailable.                  |
+| `diff_available`    | bool   | False when the installed package list cannot be read. |
+| `archives`          | array  | Archive names, sanitized.                             |
+| `size`              | number | Total archive size in bytes.                          |
+| `checksums`         | string | `pending` at plan time.                               |
+
+### `package_diff`
+
+Restore only. Emitted between `plan` and the gate.
+
+```json
+{"v":1,"event":"package_diff","category":"to_install","part":1,"parts":2,"packages":["pkg-a","pkg-b"]}
+```
+
+- Categories: `to_install`, `already_installed`, `device_only`.
+- `part` is one-based; `parts` is the number of chunks in that category.
+- At most 500 package names per chunk, and a chunk closes early once its encoded
+  size approaches 48 KiB. Every emitted line stays under 64 KiB even if a name
+  is pathologically long.
+- Names are sorted for deterministic output.
+- When `diff_available` is false, no chunks are emitted.
+
+The diff is informational. Restore reinstalls every package from the manifest,
+including already-installed ones, and never uninstalls device-only packages.
+
+### Restore confirmation gate
+
+After `plan` and the `package_diff` chunks, restore waits for exactly one line
+on stdin. A short prompt, `Type RESTORE to continue:`, is written to stderr
+only, so a human running the CLI sees instructions while stdout stays protocol
+only. There is no timeout; the consumer owns cancellation and cancels by
+signal.
+
+The line is a JSON object with a `confirm` field:
+
+```json
+{"confirm":"RESTORE"}
+```
+
+- `RESTORE`, after trimming surrounding whitespace and matching
+  case-sensitively, proceeds with verification and extraction.
+- `CANCEL`, EOF, malformed JSON, a non-object, a missing `confirm` field, or a
+  line over 4 KiB emits `cancelled` with reason `declined`, removes temporary
+  files and exits `0`.
+
+### `verify`
+
+Restore only. Emitted once per archive after confirmation and before
+extraction.
+
+```json
+{"v":1,"event":"verify","state":"ok","details":"home.tar.gz a1b2c3d4e5f6"}
+```
+
+| Field     | Type   | Meaning                                  |
+| --------- | ------ | ---------------------------------------- |
+| `state`   | string | `ok` or `failed`.                        |
+| `details` | string | Sanitized archive name and short digest. |
+
+Any `failed` verify aborts the restore before extraction.
+
 ### `stage`
 
-A step of a multi-step operation moves state. Emitted by `backup`.
+A step of a multi-step operation moves state. Emitted by `backup` and
+`restore`.
 
 ```json
 {"v":1,"event":"stage","id":"archive","label":"Archiving directories","state":"start","index":2,"total":4}
@@ -89,7 +189,8 @@ A step of a multi-step operation moves state. Emitted by `backup`.
 
 ### `progress`
 
-Progress inside the active stage. Emitted while archiving and uploading.
+Progress inside the active stage. Emitted while archiving, uploading,
+downloading, verifying, extracting and reinstalling packages.
 
 ```json
 {"v":1,"event":"progress","stage":"archive","current":31457280,"total":91234567,"detail":"Home directory (~)"}
@@ -101,6 +202,17 @@ Progress inside the active stage. Emitted while archiving and uploading.
 | `current`| number         | Units completed so far.                   |
 | `total`  | number or null | Units in total when known.                |
 | `detail` | string or null | Current step description, markup removed. |
+| `unit`   | string or null | Unit of `current` and `total`, see below. |
+
+`unit` values:
+
+| Value      | Used by                   |
+| ---------- | ------------------------- |
+| `bytes`    | download, archive reading |
+| `items`    | verification, extraction  |
+| `packages` | package reinstall         |
+
+A missing `unit` keeps its old meaning: unspecified units.
 
 Progress is advisory. A consumer must not treat a missing `progress` event as
 an error, and must tolerate `current` going backwards when a new task starts.
@@ -138,11 +250,57 @@ The operation finished. Exactly one `result` per successful command.
 | `size`         | number         | `backup`: total archive size in bytes.             |
 | `packages`     | number         | `backup`: packages recorded.                       |
 | `archives`     | number         | `backup`: archives written.                        |
-| `verified`     | bool or null   | Reserved for checksum verification.                |
+| `verified`     | bool or null   | `backup`: always `null`. `restore`: true when every checksum matched. |
 | `storage`      | string         | `backup`: storage backend.                         |
 
 Fields that do not apply to a command are absent rather than `null`, except
-`verified`, which stays `null` until verification lands.
+`backup`'s `verified`, which stays `null` because backup does not verify
+checksums.
+
+#### Restore result
+
+```json
+{"v":1,"event":"result","ok":true,"name":"termux_backup_20261210_041500","size":23940169772,"verified":true,"packages":1947,"packages_installed":1940,"packages_failed":["pkg-x"],"archives":3,"archives_failed":[],"warnings":true,"restart_required":true,"duration_ms":812345}
+```
+
+| Field                | Type   | Meaning                            |
+| -------------------- | ------ | ---------------------------------- |
+| `ok`                 | bool   | Always `true` for `result`.        |
+| `name`               | string | Backup name.                       |
+| `size`               | number | Total size in bytes.               |
+| `verified`           | bool   | True when every checksum matched.  |
+| `packages`           | number | Packages in the manifest.          |
+| `packages_installed` | number | Packages reinstalled successfully. |
+| `packages_failed`    | array  | Packages that failed, sanitized.    |
+| `archives`           | number | Archives extracted successfully.   |
+| `archives_failed`    | array  | Archives that failed, sanitized.    |
+| `warnings`           | bool   | True when any failure was tolerated. |
+| `restart_required`   | bool   | Always true for restore.           |
+| `duration_ms`        | number | Wall-clock duration.               |
+
+Exit code is `0` when the restore completes, including partial completion with
+`warnings: true`.
+
+#### Destructive command results
+
+```json
+{"v":1,"event":"result","ok":true,"command":"delete","name":"termux_backup_1","storage":"github","deleted":true}
+{"v":1,"event":"result","ok":true,"command":"clear-logs","freed":20480,"missing":false}
+{"v":1,"event":"result","ok":true,"command":"clear-cache","freed":1073741824,"targets":["~/.cache","~/.npm"],"warnings":false}
+{"v":1,"event":"result","ok":true,"command":"import-config","target":"~/config-export.json"}
+```
+
+| Command         | Extra fields                 |
+| --------------- | ---------------------------- |
+| `delete`        | `name`, `storage`, `deleted`  |
+| `clear-logs`    | `freed`, `missing`           |
+| `clear-cache`   | `freed`, `targets`, `warnings` |
+| `import-config` | `target`                     |
+
+`targets` holds the human labels of the cleared cache directories, not raw
+paths. Per-target failures emit a `log` WARNING and set `warnings: true`;
+remaining targets still run. `import-config` rejects non-object JSON and skips
+values containing `REDACTED`, matching the current behavior.
 
 ### `error`
 
@@ -160,11 +318,31 @@ The operation failed. The process exits non-zero after this event.
 
 ### `cancelled`
 
-The user interrupted the operation. Emitted on `Ctrl+C` before exit `130`.
+The operation stopped without completing. Emitted before exit `130`, or with
+exit `0` when the restore gate declined.
 
 ```json
-{"v":1,"event":"cancelled","reason":"interrupted"}
+{"v":1,"event":"cancelled","reason":"declined"}
 ```
+
+| Reason        | When                                                       |
+| ------------- | ---------------------------------------------------------- |
+| `declined`    | Restore gate received CANCEL, EOF or bad input. Exits `0`. |
+| `user`        | `Ctrl+C` before extraction started. Exits `130`.            |
+| `interrupted` | `Ctrl+C` anywhere else. Exits `130`.                        |
+
+An interrupt after extraction started is not reported as `cancelled`. It emits
+`error` with the message `Restore interrupted after extraction started; the
+environment may be partial.` and exits `1`.
+
+## Exit codes
+
+| Code  | Meaning                                                                                                      |
+| ----- | ------------------------------------------------------------------------------------------------------------ |
+| `0`   | Success, including a declined restore gate and a restore that finished with `warnings: true`.                 |
+| `1`   | The operation failed; an `error` event was emitted.                                                           |
+| `2`   | Invalid usage: unsupported command for `--json-events`, destructive command without `--yes`, `restore --yes`, or a missing or invalid target. |
+| `130` | Cancelled by `Ctrl+C`; a `cancelled` event was emitted.                                                       |
 
 ## Guarantees
 
