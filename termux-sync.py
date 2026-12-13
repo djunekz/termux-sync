@@ -25,7 +25,7 @@ import datetime
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 try:
     from rich.console import Console
@@ -283,11 +283,76 @@ def emit_stage(stage_id: str, label: str, state: str, index: int = 0, total: int
          index=index, total=total)
 
 
+CONFIRM_WORDS = ("RESTORE", "CANCEL")
+
+
+def _read_confirm(max_bytes: int = 4096) -> Optional[str]:
+    """Read one confirmation line from stdin and return its exact answer.
+
+    The TUI writes a single JSON line and leaves the pipe open, so exactly one
+    line is read. Anything that is not RESTORE or CANCEL yields None, which
+    callers treat as a refusal."""
+    try:
+        line = sys.stdin.readline(max_bytes + 1)
+    except (OSError, ValueError):
+        return None
+    if not line or len(line) > max_bytes:
+        return None
+    try:
+        payload = json.loads(line)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    word = str(payload.get("confirm", "")).strip()
+    return word if word in CONFIRM_WORDS else None
+
+
+def _chunk_names(names: list[str], limit: int = 500,
+                 budget: int = 48 * 1024) -> list[list[str]]:
+    """Split names into batches that respect a count and a JSON size budget.
+
+    A name is never split, so a single name larger than the budget still gets
+    its own batch."""
+    chunks: list[list[str]] = []
+    chunk: list[str] = []
+    for name in names:
+        candidate = chunk + [name]
+        size = len(json.dumps(candidate, ensure_ascii=True, separators=(",", ":")).encode())
+        if chunk and (len(chunk) >= limit or size > budget):
+            chunks.append(chunk)
+            chunk = [name]
+        else:
+            chunk = candidate
+    if chunk:
+        chunks.append(chunk)
+    return chunks
+
+
+def _throttled(callback: Callable[[int, int], None], *, step: int = 100,
+               interval: float = 0.25,
+               clock: Callable[[], float] = time.monotonic) -> Callable[[int, int], None]:
+    """Wrap a (done, total) callback so it fires at most once per step or interval.
+
+    The final call is always forwarded so the consumer sees completion."""
+    last = clock()
+
+    def forward(done: int, total: int):
+        nonlocal last
+        now = clock()
+        if done == total or done % step == 0 or now - last >= interval:
+            last = now
+            callback(done, total)
+
+    return forward
+
+
 class _EventProgress:
     """Progress stand-in for events mode: renders nothing, reports progress."""
 
-    def __init__(self):
+    def __init__(self, unit: Optional[str] = None):
         self.tasks: dict = {}
+        self.unit = unit
 
     def __enter__(self):
         return self
@@ -324,6 +389,7 @@ class _EventProgress:
              stage=_EVENT_STAGE["id"] or "work",
              current=int(task.get("completed") or 0),
              total=task.get("total"),
+             unit=self.unit,
              detail=clean_text(detail, 200) if detail else None)
 
 
@@ -485,13 +551,14 @@ def is_narrow() -> bool:
     return console.width < 72
 
 
-def make_progress(transient: bool = False, percent: bool = False) -> Progress:
+def make_progress(transient: bool = False, percent: bool = False,
+                  unit: Optional[str] = None) -> Progress:
     """One-line-per-task progress display that never wraps.
 
     The description column takes whatever width is left and is cut with "…"
     instead of pushing the bar/time onto a second line on narrow screens."""
     if JSON_EVENTS:
-        return _EventProgress()
+        return _EventProgress(unit=unit)
     cols = [
         SpinnerColumn(),
         TextColumn(
@@ -836,19 +903,24 @@ def extract_archive(
     label: str,
     progress: Progress,
     expected_top: str | None = None,
+    on_member: Optional[Callable[[int, int], None]] = None,
 ):
     task = progress.add_task(f"[cyan]{label}", total=None)
     dest_path.mkdir(parents=True, exist_ok=True)
+    notify = on_member or (lambda done, total: None)
 
     has_data_filter = hasattr(tarfile, "data_filter")
 
     with tarfile.open(archive_path, "r:*") as tf:
-        for member in tf.getmembers():
+        members = tf.getmembers()
+        total = len(members)
+        for index, member in enumerate(members, 1):
             try:
                 _safe_extract_member(member, dest_path)
                 _check_member_root(member, dest_path, expected_top)
             except ValueError as e:
                 log("WARNING", f"Skipped unsafe archive member during restore: {e}")
+                notify(index, total)
                 continue
 
             try:
@@ -866,6 +938,7 @@ def extract_archive(
                         tf.extract(member, dest_path, set_attrs=False)
                 except Exception as e:
                     log("WARNING", f"Could not extract {member.name!r}: {e}")
+            notify(index, total)
     progress.update(task, total=1, completed=1, description=f"[green]{label} ✓")
 
 
@@ -911,6 +984,16 @@ class LocalStorage:
                 if manifest:
                     backups.append(manifest)
         return backups
+
+    def fetch_manifest(self, backup_name: str) -> Optional[dict]:
+        cleaned = _clean_backup_name(backup_name)
+        if not cleaned:
+            return None
+        try:
+            manifest = read_manifest(self.root / cleaned)
+        except (OSError, ValueError):
+            return None
+        return manifest if isinstance(manifest, dict) else None
 
     def download(self, backup_name: str, dest: Path, progress: Progress):
         backup_name = _clean_backup_name(backup_name)
@@ -1005,6 +1088,20 @@ class GDriveStorage:
             return backups
         except Exception:
             return []
+
+    def fetch_manifest(self, backup_name: str) -> Optional[dict]:
+        cleaned = _clean_backup_name(backup_name)
+        if not cleaned:
+            return None
+        try:
+            result = subprocess.run(
+                ["rclone", "cat", self._remote_path(f"{cleaned}/manifest.json")],
+                capture_output=True, text=True, check=True
+            )
+            manifest = json.loads(result.stdout)
+        except Exception:
+            return None
+        return manifest if isinstance(manifest, dict) else None
 
     def download(self, backup_name: str, dest: Path, progress: Progress):
         task = progress.add_task("[cyan]Downloading from Google Drive…", total=None)
@@ -1357,6 +1454,28 @@ class GitHubStorage:
                 "label": "",
             })
         return backups
+
+    def fetch_manifest(self, backup_name: str) -> Optional[dict]:
+        if not backup_name:
+            return None
+        release = self._get_release_by_tag(backup_name)
+        if not release:
+            return None
+        asset = next(
+            (a for a in release.get("assets", []) if a.get("name") == "manifest.json"), None
+        )
+        if not asset:
+            return None
+        import urllib.request
+        try:
+            req = urllib.request.Request(
+                self._asset_url(asset["id"]), headers=self._asset_headers()
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                manifest = json.loads(resp.read())
+        except Exception:
+            return None
+        return manifest if isinstance(manifest, dict) else None
 
     def download(self, backup_name: str, dest: Path, progress: Progress):
         import urllib.request
