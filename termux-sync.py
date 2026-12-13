@@ -1917,18 +1917,16 @@ def cmd_backup(cfg: dict, label: str = ""):
          verified=None, storage=str(cfg.get("storage", "")))
 
 
+_EXTRACT_KEYS = (("home", "Home"), ("usr_etc", "Config"), ("usr_lib", "Libs"))
 _RESTORE_STAGES = (
     ("metadata", "Metadata"),
     ("download", "Download"),
     ("verify", "Verify"),
-    ("extract:home", "Home"),
-    ("extract:usr_etc", "Config"),
-    ("extract:usr_lib", "Libs"),
+) + tuple((f"extract:{key}", label) for key, label in _EXTRACT_KEYS) + (
     ("packages", "Packages"),
     ("cleanup", "Cleanup"),
 )
 _RESTORE_STAGE_TOTAL = len(_RESTORE_STAGES)
-_EXTRACT_KEYS = (("home", "Home"), ("usr_etc", "Config"), ("usr_lib", "Libs"))
 
 
 def _restore_stage(stage_id: str, state: str) -> None:
@@ -2029,9 +2027,12 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
             device_only = sorted(installed_set - backup_set)
 
         files = manifest.get("files", {})
+        manifest_date = manifest.get("date")
+        if not isinstance(manifest_date, str):
+            manifest_date = ""
         plan = {
             "name": clean_text(name, 200),
-            "date": clean_text(_backup_date(manifest, 19), 40),
+            "date": clean_text(manifest_date, 19),
             "label": clean_text(_backup_label(manifest), 200),
             "storage": clean_text(storage_name, 40),
             "versions": {
@@ -2063,13 +2064,11 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
         sys.stderr.write("Type RESTORE to continue: ")
         sys.stderr.flush()
         if _read_confirm() != "RESTORE":
+            _RESTORE_PHASE = None
             emit("cancelled", reason="declined")
             return
 
-        if fallback:
-            # The fallback already downloaded the archives before the plan.
-            _restore_stage("download", "skipped")
-        else:
+        if not fallback:
             failure = _restore_download(storage, name, tmp_dir)
             if failure is not None:
                 _, message, hint = _explain(failure)
@@ -2171,9 +2170,12 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
         _restore_stage("packages", "failed" if packages_failed else "complete")
 
         _restore_stage("cleanup", "start")
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        cleaned = True
-        _restore_stage("cleanup", "complete")
+        try:
+            shutil.rmtree(tmp_dir)
+        except OSError as exc:
+            _emit_log("WARN", f"Could not remove the restore temp directory: {exc}")
+        cleaned = not tmp_dir.exists()
+        _restore_stage("cleanup", "complete" if cleaned else "failed")
 
         _RESTORE_PHASE = None
         emit("result",
@@ -3461,7 +3463,8 @@ def main(argv=None):
     except KeyboardInterrupt:
         if JSON_EVENTS and _RESTORE_PHASE == "protected":
             emit("error",
-                 message="Restore interrupted after extraction started; the environment may be partial.",
+                 message=("Restore interrupted after extraction started; "
+                          "the environment may be partial."),
                  hint="Check the restore result and rerun if needed.",
                  exit_code=1)
             sys.exit(1)
