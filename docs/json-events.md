@@ -74,8 +74,8 @@ commands always emit all four fields, using an empty string when a field does
 not apply: `target` holds the backup name for `restore` and `delete`, the log
 path for `clear-logs`, the shortened config path for `import-config`, and is
 empty for `clear-cache`; `name` and `storage` are set by `restore` and `delete`
-and empty otherwise. Restore emits `name` and `target` with the same backup
-name.
+and empty for the other destructive commands. Restore emits `name` and
+`target` with the same backup name.
 
 ### `backup`
 
@@ -201,7 +201,7 @@ A step of a multi-step operation moves state. Emitted by `backup` and
 
 `backup` uses the stage ids `packages`, `archive`, `manifest` and `upload`.
 
-Restore announces every stage in this table:
+A restore that reaches extraction announces every stage in this table:
 
 | id                | label    | weight |
 | ----------------- | -------- | -----: |
@@ -214,11 +214,12 @@ Restore announces every stage in this table:
 | `packages`        | Packages | 28     |
 | `cleanup`         | Cleanup  | 5      |
 
-A stage that will not run, such as an `extract:*` key missing from the
-manifest, is still announced with `state: "skipped"`. Consumers remove skipped
-stages and normalize the remaining weights; the weights need not sum to 100.
-`index` and `total` refer to the full table, not to the stages that actually
-run.
+A declined gate returns after the plan, and a failed verify exits before
+extraction, so later stages are never announced in those cases. A stage that
+will not run, such as an `extract:*` key missing from the manifest, is still
+announced with `state: "skipped"`. Consumers remove skipped stages and
+normalize the remaining weights; the weights need not sum to 100. `index` and
+`total` refer to the full table, not to the stages that actually run.
 
 ### `progress`
 
