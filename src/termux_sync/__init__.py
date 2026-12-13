@@ -302,8 +302,7 @@ def _read_confirm(max_bytes: int = 4096) -> Optional[str]:
     try:
         too_long = len(line.encode("utf-8")) > max_bytes
     except UnicodeEncodeError:
-        # Lone surrogates from a surrogateescape stream cannot be measured
-        # (or emitted) as UTF-8, so the answer fails closed.
+        # Lone surrogates from a surrogateescape stream cannot be measured as UTF-8.
         return None
     if too_long:
         return None
@@ -1926,8 +1925,7 @@ def cmd_backup(cfg: dict, label: str = ""):
 
 
 _EXTRACT_LABELS = {"home": "Home", "usr_etc": "Config", "usr_lib": "Libs"}
-# Every rooted backup item is extractable; derive the list so a new one cannot
-# be silently skipped by the restore loop or the stage table.
+# Derived from BACKUP_ITEMS so a new rooted item cannot be silently skipped.
 _EXTRACT_KEYS = tuple(
     (key, _EXTRACT_LABELS.get(key, key))
     for key, _label, item_root in BACKUP_ITEMS
@@ -2126,8 +2124,7 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
             sys.exit(1)
         _restore_stage("verify", "complete")
 
-        # From here on files may be overwritten: an interrupt is no longer a
-        # clean cancel.
+        # Files may be overwritten from here: an interrupt is no longer a clean cancel.
         _RESTORE_PHASE = "protected"
         archives_failed: list[str] = []
         archives_ok = 0
@@ -2172,8 +2169,7 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
             archives_ok += 1
             _restore_stage(stage_id, "complete")
 
-        # Keys outside the known items are never extracted, but they still
-        # count against the result so a tampered manifest cannot look clean.
+        # Unknown keys are not extracted but still count, so a tampered manifest cannot look clean.
         for key, info in files.items():
             if key in allowed_roots or not isinstance(info, dict):
                 continue
@@ -3051,7 +3047,7 @@ def _cmd_clear_cache_events(yes: bool) -> None:
                 except Exception:
                     failed += 1
             if failed:
-                # The label is a success only when its whole directory is gone.
+                # A label counts as success only when its whole directory is gone.
                 warnings = True
                 _emit_log("WARN", f"Failed to remove {failed} item(s) from {label}")
                 continue
@@ -3218,10 +3214,8 @@ def _cmd_import_config_events(input_path: str, yes: bool) -> None:
         sys.exit(2)
 
     src = Path(raw).expanduser()
-    # load_config registers the configured secrets, so the path is scrubbed in
-    # the start event too; it must precede both emits. The source itself is
-    # validated after the start so a missing or corrupt file still reports a
-    # first event.
+    # load_config registers the configured secrets, so the start event is scrubbed too.
+    # The source is validated after the start so a missing file still reports a first event.
     existing = load_config()
     _op_start("import-config", target=clean_text(short_path(src), 400))
 
