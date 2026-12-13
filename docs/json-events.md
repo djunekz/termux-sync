@@ -6,7 +6,10 @@ nothing else, so a reader can parse it without filtering out panels, spinners
 or colour. Human-readable output is unchanged in content, but it moves to
 stderr.
 
-The flag is additive. Without it, every command behaves exactly as before.
+The flag is additive. Without it, every command behaves exactly as before,
+except two new overwrite prompts in human mode: `import-config` confirms before
+replacing `config.json`, and `export-config` confirms before overwriting an
+existing file. `--yes` skips both.
 
 ## Availability
 
@@ -66,7 +69,13 @@ commands.
 | `target`  | string | Optional. Primary target, for example a backup name, a log path or a config path. |
 
 `command` and `target` are optional additions; consumers must tolerate their
-absence. Restore emits both `name` and `target` with the same backup name.
+absence. `backup` emits only `name` and `storage`. Restore and the destructive
+commands always emit all four fields, using an empty string when a field does
+not apply: `target` holds the backup name for `restore` and `delete`, the log
+path for `clear-logs`, the shortened config path for `import-config`, and is
+empty for `clear-cache`; `name` and `storage` are set by `restore` and `delete`
+and empty otherwise. Restore emits `name` and `target` with the same backup
+name.
 
 ### `backup`
 
@@ -136,6 +145,9 @@ including already-installed ones, and never uninstalls device-only packages.
 
 ### Restore confirmation gate
 
+Restore requires `--name` in events mode: a missing name emits `error` and
+exits `2`. The human path keeps its interactive picker.
+
 After `plan` and the `package_diff` chunks, restore waits for exactly one line
 on stdin. A short prompt, `Type RESTORE to continue:`, is written to stderr
 only, so a human running the CLI sees instructions while stdout stays protocol
@@ -181,11 +193,32 @@ A step of a multi-step operation moves state. Emitted by `backup` and
 
 | Field   | Type   | Meaning                                              |
 | ------- | ------ | ---------------------------------------------------- |
-| `id`    | string | Stable stage id: `packages`, `archive`, `manifest`, `upload`. |
+| `id`    | string | Stable stage id, see below.                           |
 | `label` | string | Human-readable stage name.                           |
 | `state` | string | `start`, `complete`, `failed` or `skipped`.          |
 | `index` | number | One-based position in the stage list.                |
 | `total` | number | Number of stages.                                    |
+
+`backup` uses the stage ids `packages`, `archive`, `manifest` and `upload`.
+
+Restore announces every stage in this table:
+
+| id                | label    | weight |
+| ----------------- | -------- | -----: |
+| `metadata`        | Metadata | 2      |
+| `download`        | Download | 25     |
+| `verify`          | Verify   | 15     |
+| `extract:home`    | Home     | 20     |
+| `extract:usr_etc` | Config   | 5      |
+| `extract:usr_lib` | Libs     | 5      |
+| `packages`        | Packages | 28     |
+| `cleanup`         | Cleanup  | 5      |
+
+A stage that will not run, such as an `extract:*` key missing from the
+manifest, is still announced with `state: "skipped"`. Consumers remove skipped
+stages and normalize the remaining weights; the weights need not sum to 100.
+`index` and `total` refer to the full table, not to the stages that actually
+run.
 
 ### `progress`
 
@@ -245,13 +278,13 @@ The operation finished. Exactly one `result` per successful command.
 | -------------- | -------------- | -------------------------------------------------- |
 | `ok`           | bool           | Always `true` for `result`; failures use `error`.  |
 | `count`        | number         | `list` and `logs`: number of entries emitted.      |
-| `missing`      | bool           | `logs` only: the log file does not exist yet.      |
-| `name`         | string         | `backup`: backup name.                             |
-| `size`         | number         | `backup`: total archive size in bytes.             |
-| `packages`     | number         | `backup`: packages recorded.                       |
-| `archives`     | number         | `backup`: archives written.                        |
+| `missing`      | bool           | `logs` and `clear-logs`: the log file does not exist. `clear-logs` also emits `freed: 0`. |
+| `name`         | string         | `backup`, `restore` and `delete`: backup name.     |
+| `size`         | number         | `backup` and `restore`: total size in bytes.       |
+| `packages`     | number         | `backup`: packages recorded. `restore`: packages in the manifest. |
+| `archives`     | number         | `backup`: archives written. `restore`: archives extracted successfully. |
 | `verified`     | bool or null   | `backup`: always `null`. `restore`: true when every checksum matched. |
-| `storage`      | string         | `backup`: storage backend.                         |
+| `storage`      | string         | `backup` and `delete`: storage backend.            |
 
 Fields that do not apply to a command are absent rather than `null`, except
 `backup`'s `verified`, which stays `null` because backup does not verify
@@ -297,7 +330,9 @@ Exit code is `0` when the restore completes, including partial completion with
 | `clear-cache`   | `freed`, `targets`, `warnings` |
 | `import-config` | `target`                     |
 
-`targets` holds the human labels of the cleared cache directories, not raw
+`clear-logs` emits `missing: true` with `freed: 0` when the log file does not
+exist, and `missing: false` with the old file size as `freed` after truncating
+it. `targets` holds the human labels of the cleared cache directories, not raw
 paths. Per-target failures emit a `log` WARNING and set `warnings: true`;
 remaining targets still run. `import-config` rejects non-object JSON and skips
 values containing `REDACTED`, matching the current behavior.
@@ -327,9 +362,9 @@ exit `0` when the restore gate declined.
 
 | Reason        | When                                                       |
 | ------------- | ---------------------------------------------------------- |
-| `declined`    | Restore gate received CANCEL, EOF or bad input. Exits `0`. |
-| `user`        | `Ctrl+C` before extraction started. Exits `130`.            |
-| `interrupted` | `Ctrl+C` anywhere else. Exits `130`.                        |
+| `declined`    | Restore gate received CANCEL, EOF or bad input. Exits `0`.          |
+| `user`        | `Ctrl+C` during restore, before extraction started. Exits `130`.    |
+| `interrupted` | `Ctrl+C` in any other command. Exits `130`.                         |
 
 An interrupt after extraction started is not reported as `cancelled`. It emits
 `error` with the message `Restore interrupted after extraction started; the
@@ -341,7 +376,7 @@ environment may be partial.` and exits `1`.
 | ----- | ------------------------------------------------------------------------------------------------------------ |
 | `0`   | Success, including a declined restore gate and a restore that finished with `warnings: true`.                 |
 | `1`   | The operation failed; an `error` event was emitted.                                                           |
-| `2`   | Invalid usage: unsupported command for `--json-events`, destructive command without `--yes`, `restore --yes`, or a missing or invalid target. |
+| `2`   | Invalid usage: unsupported command for `--json-events`, destructive command without `--yes`, `restore --yes` in events mode, or a missing or invalid target. |
 | `130` | Cancelled by `Ctrl+C`; a `cancelled` event was emitted.                                                       |
 
 ## Guarantees
