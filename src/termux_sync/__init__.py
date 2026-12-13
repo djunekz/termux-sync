@@ -297,7 +297,15 @@ def _read_confirm(max_bytes: int = 4096) -> Optional[str]:
         line = sys.stdin.readline(max_bytes + 1)
     except (OSError, ValueError):
         return None
-    if not line or len(line.encode("utf-8")) > max_bytes:
+    if not line:
+        return None
+    try:
+        too_long = len(line.encode("utf-8")) > max_bytes
+    except UnicodeEncodeError:
+        # Lone surrogates from a surrogateescape stream cannot be measured
+        # (or emitted) as UTF-8, so the answer fails closed.
+        return None
+    if too_long:
         return None
     try:
         payload = json.loads(line)
@@ -1917,7 +1925,14 @@ def cmd_backup(cfg: dict, label: str = ""):
          verified=None, storage=str(cfg.get("storage", "")))
 
 
-_EXTRACT_KEYS = (("home", "Home"), ("usr_etc", "Config"), ("usr_lib", "Libs"))
+_EXTRACT_LABELS = {"home": "Home", "usr_etc": "Config", "usr_lib": "Libs"}
+# Every rooted backup item is extractable; derive the list so a new one cannot
+# be silently skipped by the restore loop or the stage table.
+_EXTRACT_KEYS = tuple(
+    (key, _EXTRACT_LABELS.get(key, key))
+    for key, _label, item_root in BACKUP_ITEMS
+    if item_root is not None
+)
 _RESTORE_STAGES = (
     ("metadata", "Metadata"),
     ("download", "Download"),
@@ -2188,7 +2203,7 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
              packages_failed=[clean_text(p, 200) for p in packages_failed],
              archives=archives_ok,
              archives_failed=[clean_text(a, 200) for a in archives_failed],
-             warnings=bool(archives_failed or packages_failed),
+             warnings=bool(archives_failed or packages_failed or not cleaned),
              restart_required=True,
              duration_ms=int((time.monotonic() - started) * 1000))
     except KeyboardInterrupt:
@@ -2445,6 +2460,7 @@ def _cmd_delete_events(cfg: dict, backup_name: str, yes: bool) -> None:
     storage_name = str(cfg.get("storage") or "")
     _op_start("delete", target=name, name=name, storage=storage_name)
     get_storage(cfg).delete_backup(name)
+    log("INFO", f"Deleted backup: {name}")
     emit("result", ok=True, command="delete", name=clean_text(name, 200),
          storage=clean_text(storage_name, 40), deleted=True)
 

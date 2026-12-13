@@ -349,3 +349,196 @@ def test_restore_interrupt_after_extraction_is_error(json_mode, config_home, mon
         ts.main(["restore", "--name", "b1"])
     assert exc.value.code == 1
     assert events(capsys)[-1]["event"] == "error"
+
+
+def test_read_confirm_rejects_lone_surrogate(monkeypatch):
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"RESTORE","note":"\ud800"}\n'))
+    assert ts._read_confirm() is None
+
+
+@pytest.mark.parametrize("line", ["not json\n", "[1, 2]\n", '{"other":"x"}\n'])
+def test_restore_events_gate_rejects_bad_input(
+    termux_tree, local_cfg, json_mode, monkeypatch, capsys, line
+):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO(line))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    payloads = events(capsys)
+    assert payloads[-1] == {"v": 1, "event": "cancelled", "reason": "declined"}
+    assert not (ts._tmp_root() / f"restore_{backup['name']}").exists()
+
+
+HOSTILE = "bad\x1b]0;title\x07 \u202e reversed \u2028 line \u2029"
+
+
+def test_restore_events_sanitizes_manifest_text(
+    termux_tree, local_cfg, json_mode, monkeypatch, capsys
+):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    manifest_path = ts.LocalStorage(local_cfg).root / backup["name"] / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["label"] = HOSTILE
+    manifest["version"] = HOSTILE
+    manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"CANCEL"}\n'))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    out = capsys.readouterr().out
+    payloads = [json.loads(line) for line in out.splitlines() if line.strip()]
+    plan = [p for p in payloads if p["event"] == "plan"][0]
+    for value in (plan["label"], plan["versions"]["backup"]):
+        assert "\x1b" not in value
+        assert "\x07" not in value
+        assert "\u202e" not in value
+    assert "\u2028" not in out
+    assert "\u2029" not in out
+
+
+def test_restore_events_sanitizes_error_text(
+    termux_tree, local_cfg, json_mode, monkeypatch, capsys
+):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+
+    def failing_download(self, name, dest, progress):
+        raise RuntimeError(HOSTILE)
+
+    monkeypatch.setattr(ts.LocalStorage, "download", failing_download)
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"RESTORE"}\n'))
+    with pytest.raises(SystemExit) as exc:
+        ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    payloads = [json.loads(line) for line in out.splitlines() if line.strip()]
+    error = [p for p in payloads if p["event"] == "error"][-1]
+    assert "\x1b" not in error["message"]
+    assert "\x07" not in error["message"]
+    assert "\u202e" not in error["message"]
+    assert "\u2028" not in out
+
+
+def test_restore_events_redacts_configured_secrets(
+    termux_tree, local_cfg, json_mode, monkeypatch, capsys
+):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    cfg = dict(local_cfg, github_token="customtoken123", encrypt_password="hunter2secret")
+    monkeypatch.setattr(ts, "_CONFIG_SECRETS", [])
+    ts._register_config_secrets(cfg)
+    manifest_path = ts.LocalStorage(cfg).root / backup["name"] / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["label"] = "token customtoken123 pass hunter2secret"
+    manifest_path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"CANCEL"}\n'))
+    ts.cmd_restore(cfg, backup_name=backup["name"])
+    out = capsys.readouterr().out
+    assert "customtoken123" not in out
+    assert "hunter2secret" not in out
+    payloads = [json.loads(line) for line in out.splitlines() if line.strip()]
+    plan = [p for p in payloads if p["event"] == "plan"][0]
+    assert "[redacted]" in plan["label"]
+
+
+class BrokenStdout:
+    def write(self, text):
+        raise BrokenPipeError
+
+    def flush(self):
+        raise BrokenPipeError
+
+    def fileno(self):
+        raise OSError("no fileno")
+
+
+def test_restore_events_closed_stdout_before_gate(
+    termux_tree, local_cfg, json_mode, monkeypatch, capsys
+):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    monkeypatch.setattr(ts.sys, "stdout", BrokenStdout())
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"CANCEL"}\n'))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])  # no traceback
+    assert not (ts._tmp_root() / f"restore_{backup['name']}").exists()
+
+
+def test_restore_events_closed_stdout_after_gate(
+    termux_tree, local_cfg, json_mode, monkeypatch, capsys
+):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+
+    class BreakAfterGate(io.StringIO):
+        def readline(self, *args):
+            line = super().readline(*args)
+            monkeypatch.setattr(ts.sys, "stdout", BrokenStdout())
+            return line
+
+    monkeypatch.setattr(ts.sys, "stdin", BreakAfterGate('{"confirm":"RESTORE"}\n'))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])  # no traceback
+    assert (termux_tree / "home" / ".bashrc").read_text() == "alias ll='ls -l'\n"
+    assert not (ts._tmp_root() / f"restore_{backup['name']}").exists()
+
+
+def test_restore_events_partial_extraction_warns(
+    termux_tree, local_cfg, json_mode, monkeypatch, capsys
+):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    real_extract = ts.extract_archive
+
+    def flaky(archive, dest, label, progress, **kwargs):
+        if str(archive).endswith("usr_etc.tar.gz"):
+            raise OSError("boom")
+        return real_extract(archive, dest, label, progress, **kwargs)
+
+    monkeypatch.setattr(ts, "extract_archive", flaky)
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"RESTORE"}\n'))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    result = events(capsys)[-1]
+    assert result["ok"] is True
+    assert result["warnings"] is True
+    assert result["archives_failed"] == [backup["files"]["usr_etc"]["archive"]]
+    assert result["archives"] == 1
+
+
+def test_restore_events_partial_packages_warns(
+    termux_tree, local_cfg, json_mode, monkeypatch, capsys
+):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    monkeypatch.setattr(ts, "install_packages", lambda pkg_list, console: ["python"])
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"RESTORE"}\n'))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    result = events(capsys)[-1]
+    assert result["ok"] is True
+    assert result["warnings"] is True
+    assert result["packages_failed"] == ["python"]
+
+
+def test_restore_interrupt_before_extraction_is_user(
+    json_mode, config_home, monkeypatch, capsys
+):
+    monkeypatch.setattr(ts, "_RESTORE_PHASE", "metadata")
+    monkeypatch.setattr(ts, "load_config", lambda: dict(ts.DEFAULT_CONFIG))
+    monkeypatch.setattr(
+        ts, "cmd_restore", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt())
+    )
+    with pytest.raises(SystemExit) as exc:
+        ts.main(["restore", "--name", "b1"])
+    assert exc.value.code == 130
+    assert events(capsys)[-1] == {"v": 1, "event": "cancelled", "reason": "user"}
+
+
+def test_interrupt_outside_restore_is_interrupted(
+    json_mode, config_home, monkeypatch, capsys
+):
+    monkeypatch.setattr(ts, "_RESTORE_PHASE", None)
+    monkeypatch.setattr(ts, "load_config", lambda: dict(ts.DEFAULT_CONFIG))
+    monkeypatch.setattr(
+        ts, "cmd_backup", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt())
+    )
+    with pytest.raises(SystemExit) as exc:
+        ts.main(["backup"])
+    assert exc.value.code == 130
+    assert events(capsys)[-1] == {"v": 1, "event": "cancelled", "reason": "interrupted"}

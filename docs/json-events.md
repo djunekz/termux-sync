@@ -55,7 +55,8 @@ unsupported protocol rather than guess.
 ### `start`
 
 The operation began. Emitted by `backup`, `restore` and the destructive
-commands.
+commands. Destructive commands emit it only after `--yes` and target validation
+have passed; a refusal emits just an `error`.
 
 ```json
 {"v":1,"event":"start","command":"restore","target":"termux_backup_20261210_041500","name":"termux_backup_20261210_041500","storage":"github"}
@@ -217,9 +218,12 @@ A restore that reaches extraction announces every stage in this table:
 A declined gate returns after the plan, and a failed verify exits before
 extraction, so later stages are never announced in those cases. A stage that
 will not run, such as an `extract:*` key missing from the manifest, is still
-announced with `state: "skipped"`. Consumers remove skipped stages and
-normalize the remaining weights; the weights need not sum to 100. `index` and
-`total` refer to the full table, not to the stages that actually run.
+announced with `state: "skipped"`. When the manifest had to be downloaded
+before the plan, `download` is announced with `start` and `complete` before
+`plan`, and nothing is announced for it after the gate. Consumers remove
+skipped stages and normalize the remaining weights; the weights need not sum to
+100. `index` and `total` refer to the full table, not to the stages that
+actually run.
 
 ### `progress`
 
@@ -242,7 +246,7 @@ downloading, verifying, extracting and reinstalling packages.
 
 | Value      | Used by                   |
 | ---------- | ------------------------- |
-| `bytes`    | download, archive reading |
+| `bytes`    | download                  |
 | `items`    | verification, extraction  |
 | `packages` | package reinstall         |
 
