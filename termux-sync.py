@@ -71,8 +71,19 @@ BACKUP_ITEMS  = [
     ("packages",    "Installed package list",          None),
     ("home",        "Home directory (~)",              TERMUX_FILES),
     ("usr_etc",     "Termux config (/usr/etc)",        TERMUX_HOME / "etc"),
-    ("usr_lib",     "Shared libraries (/usr/lib)",     TERMUX_HOME / "lib"),
 ]
+
+RESTORE_KEYS  = frozenset({"home", "usr_etc"})
+APP_STATE_DIR = (".config", "termux-sync")
+AUTORUN_PATHS = {
+    "home": (
+        ".bashrc", ".bash_profile", ".bash_login", ".profile",
+        ".zshrc", ".zshenv", ".zprofile", ".zlogin",
+        ".ssh/authorized_keys", ".ssh/rc", ".ssh/config",
+        ".termux/boot", ".config/fish/config.fish",
+    ),
+    "usr_etc": ("apt", "profile", "profile.d", "bash.bashrc", "termux-login.sh"),
+}
 
 BANNER = r"""
   ████████╗███████╗██████╗ ███╗   ███╗██╗   ██╗██╗  ██╗
@@ -808,6 +819,36 @@ def _check_member_root(member: tarfile.TarInfo, dest_path: Path, expected_top: s
             )
 
 
+def _member_rel_parts(member_name: str, expected_top: str | None) -> tuple:
+    parts = tuple(p for p in Path(member_name).parts if p != ".")
+    if expected_top is not None and parts and parts[0] == expected_top:
+        return parts[1:]
+    return parts
+
+
+def _autorun_match(key: str, rel_parts: tuple) -> str | None:
+    rel = "/".join(rel_parts)
+    for entry in AUTORUN_PATHS.get(key, ()):
+        if rel == entry or rel.startswith(entry + "/"):
+            return rel
+    return None
+
+
+def scan_autorun(archive_path: Path, key: str, expected_top: str | None) -> list[str]:
+    found: list[str] = []
+    try:
+        with tarfile.open(archive_path, "r|*") as tf:
+            for member in tf:
+                if member.isdir():
+                    continue
+                rel = _autorun_match(key, _member_rel_parts(member.name, expected_top))
+                if rel is not None and rel not in found:
+                    found.append(rel)
+    except (tarfile.TarError, OSError, EOFError):
+        pass
+    return found
+
+
 def extract_archive(
     archive_path: Path,
     dest_path: Path,
@@ -827,6 +868,10 @@ def extract_archive(
                 _check_member_root(member, dest_path, expected_top)
             except ValueError as e:
                 log("WARNING", f"Skipped unsafe archive member during restore: {e}")
+                continue
+
+            if _member_rel_parts(member.name, expected_top)[:2] == APP_STATE_DIR:
+                log("WARNING", f"Skipped termux-sync's own state during restore: {member.name!r}")
                 continue
 
             try:
@@ -1881,6 +1926,43 @@ def cmd_restore(cfg: dict, backup_name: str = ""):
         shutil.rmtree(tmp_dir, ignore_errors=True)
         return
 
+    scan_tops = {
+        item_key: Path(item_root).resolve().name
+        for item_key, _label, item_root in BACKUP_ITEMS
+        if item_root is not None and item_key in RESTORE_KEYS
+    }
+    autorun = []
+    for key, info in manifest.get("files", {}).items():
+        archive_name = info.get("archive", "")
+        if key not in scan_tops or _clean_backup_name(archive_name) != archive_name:
+            continue
+        archive_file = tmp_dir / archive_name
+        if not archive_file.exists():
+            continue
+        prefix_text = "~/" if key == "home" else "$PREFIX/etc/"
+        autorun.extend(prefix_text + rel for rel in scan_autorun(archive_file, key, scan_tops[key]))
+
+    if autorun:
+        shown = "\n".join(f"  {_safe_meta(path, 120)}" for path in autorun[:12])
+        if len(autorun) > 12:
+            shown += f"\n  … and {len(autorun) - 12} more"
+        console.print()
+        console.print(Panel(
+            f"{shown}\n\n"
+            "[dim]These files run automatically when a shell starts, when apt runs or when "
+            "you log in. Only continue if you trust where this backup came from.[/dim]",
+            title="[bold red]Files that run automatically[/bold red]",
+            border_style="red",
+            padding=(0, 2),
+        ))
+        if not Confirm.ask(
+            "  [bold red]Replace these files with the ones from the backup?[/bold red]",
+            default=False,
+        ):
+            console.print("  [dim]Restore cancelled.[/dim]")
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return
+
     console.print()
     console.print("  [bold]Step 3/4[/bold]  Extracting archives…")
     with make_progress() as progress:
@@ -1891,7 +1973,7 @@ def cmd_restore(cfg: dict, backup_name: str = ""):
         allowed_roots = {}
         expected_tops = {}
         for item_key, _label, item_root in BACKUP_ITEMS:
-            if item_root is not None:
+            if item_root is not None and item_key in RESTORE_KEYS:
                 allowed_roots[item_key] = Path(item_root).resolve().parent
                 expected_tops[item_key] = Path(item_root).resolve().name
 

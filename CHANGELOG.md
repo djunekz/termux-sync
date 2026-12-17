@@ -23,6 +23,14 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
   commands reject the flag for now. Interactive commands are unaffected when
   the flag is absent.
 
+### Removed
+- **The unused `usr_lib` backup item.** `backup` never created a `usr_lib` archive, so the entry was dead code.
+
+### Security
+- **Restore only accepts the archives that backup creates.** A manifest could name a `usr_lib` archive, which restore extracted into `$PREFIX/lib`, where Python loads `sitecustomize.py` at startup. Restore now accepts the `home` and `usr_etc` keys only and refuses every other key.
+- **Restore no longer overwrites termux-sync's own state.** Entries under `~/.config/termux-sync` are skipped, so a backup cannot replace `config.json` and redirect later backups or replace the stored token. Backups made before 1.3.9 contain that folder; restoring one no longer restores the old configuration, so run `termux-sync setup` afterwards.
+- **Restore lists the files that run automatically and asks before replacing them.** Shell startup files, `~/.ssh/authorized_keys`, `~/.ssh/config`, `~/.termux/boot`, `$PREFIX/etc/apt`, `$PREFIX/etc/profile` and `$PREFIX/etc/profile.d` are shown in a separate prompt that defaults to No. Declining cancels the restore before anything is extracted. The checksum in `manifest.json` only detects damage, not who made the backup, so this prompt is the check against a backup that someone else wrote to shared storage. `SECURITY.md` describes what restore does and does not protect against.
+
 ---
 
 ## [1.3.10] - 2026-12-03

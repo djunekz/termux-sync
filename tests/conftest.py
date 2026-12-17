@@ -40,7 +40,6 @@ def termux_tree(tmp_path, monkeypatch):
             ("packages", "Installed package list", None),
             ("home", "Home directory (~)", home),
             ("usr_etc", "Termux config (/usr/etc)", usr / "etc"),
-            ("usr_lib", "Shared libraries (/usr/lib)", usr / "lib"),
         ],
     )
     monkeypatch.setattr(ts, "get_installed_packages", lambda: ["git", "python"])

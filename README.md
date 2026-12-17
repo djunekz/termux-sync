@@ -396,7 +396,7 @@ termux-sync setup
 termux-sync restore
 ```
 
-The restore process verifies checksums, extracts the archives, and reinstalls all packages automatically.
+The restore process verifies checksums, extracts the archives, and reinstalls all packages automatically. If the backup contains files that run automatically (shell startup files, SSH keys and config, apt and profile configuration), it lists them and asks again before replacing them.
 
 ---
 
