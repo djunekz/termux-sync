@@ -25,7 +25,7 @@ import datetime
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 try:
     from rich.console import Console
@@ -193,8 +193,9 @@ ISSUES_URL = "https://github.com/djunekz/termux-sync/issues"
 # Human output keeps its Rich styling, moved to stderr so a reader can parse
 # stdout without filtering. The protocol is documented in docs/json-events.md.
 JSON_EVENTS      = False
-EVENT_PROTOCOL   = 1
-EVENT_COMMANDS   = ("list", "logs", "backup")
+EVENT_PROTOCOL   = 2
+EVENT_COMMANDS   = ("list", "logs", "backup", "restore", "delete", "clear-logs",
+                    "clear-cache", "import-config")
 
 _ESCAPE_SEQUENCE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"      # OSC … BEL / ST
@@ -215,6 +216,13 @@ _BIDI_CHARS    = re.compile("[\u202a-\u202e\u2066-\u2069]")
 _RICH_MARKUP   = re.compile(r"\[/?[A-Za-z][^\[\]]{0,60}\]")
 
 _EVENT_STAGE = {"id": ""}
+class _RestorePhase:
+    """Restore phase shared with main's interrupt handler."""
+
+    current: Optional[str] = None
+
+
+_RESTORE_PHASE = _RestorePhase()
 _CONFIG_SECRETS: list[str] = []
 
 
@@ -266,17 +274,111 @@ def emit(event: str, **fields):
             pass
 
 
+def _require_yes(command: str, yes: bool) -> None:
+    if yes:
+        return
+    emit("error",
+         message=f"{command} needs --yes with --json-events.",
+         hint="Re-run with --yes after checking the target.",
+         exit_code=2)
+    sys.exit(2)
+
+
+def _op_start(command: str, target: str = "", name: str = "", storage: str = "") -> None:
+    emit("start", command=clean_text(command, 40), target=clean_text(target, 200),
+         name=clean_text(name, 200), storage=clean_text(storage, 40))
+
+
+def _emit_log(level: str, message: str) -> None:
+    log("WARNING" if level == "WARN" else level, message)
+    if JSON_EVENTS:
+        emit("log", level=level, message=clean_text(message, 2000))
+
+
 def emit_stage(stage_id: str, label: str, state: str, index: int = 0, total: int = 0):
     _EVENT_STAGE["id"] = stage_id
     emit("stage", id=stage_id, label=clean_text(label, 120), state=state,
          index=index, total=total)
 
 
+CONFIRM_WORDS = ("RESTORE", "AUTORUN", "CANCEL")
+
+
+def _read_confirm(max_bytes: int = 4096) -> Optional[str]:
+    """Read one confirmation line from stdin and return its exact answer.
+
+    The TUI writes a single JSON line and leaves the pipe open, so exactly one
+    line is read. Anything that is not RESTORE, AUTORUN or CANCEL yields None,
+    which callers treat as a refusal."""
+    try:
+        line = sys.stdin.readline(max_bytes + 1)
+    except (OSError, ValueError):
+        return None
+    if not line:
+        return None
+    try:
+        too_long = len(line.encode("utf-8")) > max_bytes
+    except UnicodeEncodeError:
+        # Lone surrogates from a surrogateescape stream cannot be measured as UTF-8.
+        return None
+    if too_long:
+        return None
+    try:
+        payload = json.loads(line)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    word = str(payload.get("confirm", "")).strip()
+    return word if word in CONFIRM_WORDS else None
+
+
+def _chunk_names(names: list[str], limit: int = 500,
+                 budget: int = 48 * 1024) -> list[list[str]]:
+    """Split names into batches that respect a count and a JSON size budget.
+
+    A name is never split, so a single name larger than the budget still gets
+    its own batch."""
+    chunks: list[list[str]] = []
+    chunk: list[str] = []
+    for name in names:
+        candidate = chunk + [name]
+        size = len(json.dumps(candidate, ensure_ascii=True, separators=(",", ":")).encode())
+        if chunk and (len(chunk) >= limit or size > budget):
+            chunks.append(chunk)
+            chunk = [name]
+        else:
+            chunk = candidate
+    if chunk:
+        chunks.append(chunk)
+    return chunks
+
+
+def _throttled(callback: Callable[[int, int], None], *, step: int = 100,
+               interval: float = 0.25,
+               clock: Callable[[], float] = time.monotonic) -> Callable[[int, int], None]:
+    """Wrap a (done, total) callback so it fires at most once per step or interval.
+
+    The final call is always forwarded so the consumer sees completion. A
+    non-positive step disables step-based forwarding instead of raising."""
+    last = clock()
+
+    def forward(done: int, total: int):
+        nonlocal last
+        now = clock()
+        if done == total or (step > 0 and done % step == 0) or now - last >= interval:
+            last = now
+            callback(done, total)
+
+    return forward
+
+
 class _EventProgress:
     """Progress stand-in for events mode: renders nothing, reports progress."""
 
-    def __init__(self):
+    def __init__(self, unit: Optional[str] = None):
         self.tasks: dict = {}
+        self.unit = unit
 
     def __enter__(self):
         return self
@@ -313,6 +415,7 @@ class _EventProgress:
              stage=_EVENT_STAGE["id"] or "work",
              current=int(task.get("completed") or 0),
              total=task.get("total"),
+             unit=clean_text(self.unit, 40) if self.unit else None,
              detail=clean_text(detail, 200) if detail else None)
 
 
@@ -474,13 +577,14 @@ def is_narrow() -> bool:
     return console.width < 72
 
 
-def make_progress(transient: bool = False, percent: bool = False) -> Progress:
+def make_progress(transient: bool = False, percent: bool = False,
+                  unit: Optional[str] = None) -> Progress:
     """One-line-per-task progress display that never wraps.
 
     The description column takes whatever width is left and is cut with "…"
     instead of pushing the bar/time onto a second line on narrow screens."""
     if JSON_EVENTS:
-        return _EventProgress()
+        return _EventProgress(unit=unit)
     cols = [
         SpinnerColumn(),
         TextColumn(
@@ -643,7 +747,8 @@ def install_packages(pkg_list: list[str], console: Console) -> list[str]:
         return []
     failed: list[str] = []
     total = len(pkg_list)
-    with make_progress(transient=True, percent=True) as progress:
+    with make_progress(transient=True, percent=True,
+                       unit="packages" if JSON_EVENTS else None) as progress:
         task = progress.add_task("[cyan]Installing…", total=total)
         for i, pkg in enumerate(pkg_list, 1):
             progress.update(task, description=f"[cyan]{i}/{total}  {escape(pkg)}")
@@ -849,25 +954,52 @@ def scan_autorun(archive_path: Path, key: str, expected_top: str | None) -> list
     return found
 
 
+def _collect_autorun(files: dict, tmp_dir: Path) -> list[str]:
+    """List auto-running files in the archives that restore is willing to extract."""
+    scan_tops = {
+        item_key: Path(item_root).resolve().name
+        for item_key, _label, item_root in BACKUP_ITEMS
+        if item_root is not None and item_key in RESTORE_KEYS
+    }
+    autorun = []
+    for key, info in files.items():
+        if not isinstance(info, dict):
+            continue
+        archive_name = info.get("archive", "")
+        if key not in scan_tops or _clean_backup_name(archive_name) != archive_name:
+            continue
+        archive_file = tmp_dir / archive_name
+        if not archive_file.exists():
+            continue
+        prefix_text = "~/" if key == "home" else "$PREFIX/etc/"
+        autorun.extend(prefix_text + rel for rel in scan_autorun(archive_file, key, scan_tops[key]))
+    return autorun
+
+
 def extract_archive(
     archive_path: Path,
     dest_path: Path,
     label: str,
     progress: Progress,
     expected_top: str | None = None,
+    on_member: Optional[Callable[[int, int], None]] = None,
 ):
     task = progress.add_task(f"[cyan]{label}", total=None)
     dest_path.mkdir(parents=True, exist_ok=True)
+    notify = on_member or (lambda done, total: None)
 
     has_data_filter = hasattr(tarfile, "data_filter")
 
     with tarfile.open(archive_path, "r:*") as tf:
-        for member in tf.getmembers():
+        members = tf.getmembers()
+        total = len(members)
+        for index, member in enumerate(members, 1):
             try:
                 _safe_extract_member(member, dest_path)
                 _check_member_root(member, dest_path, expected_top)
             except ValueError as e:
                 log("WARNING", f"Skipped unsafe archive member during restore: {e}")
+                notify(index, total)
                 continue
 
             if _member_rel_parts(member.name, expected_top)[:2] == APP_STATE_DIR:
@@ -889,6 +1021,7 @@ def extract_archive(
                         tf.extract(member, dest_path, set_attrs=False)
                 except Exception as e:
                     log("WARNING", f"Could not extract {member.name!r}: {e}")
+            notify(index, total)
     progress.update(task, total=1, completed=1, description=f"[green]{label} ✓")
 
 
@@ -934,6 +1067,16 @@ class LocalStorage:
                 if manifest:
                     backups.append(manifest)
         return backups
+
+    def fetch_manifest(self, backup_name: str) -> Optional[dict]:
+        cleaned = _clean_backup_name(backup_name)
+        if not cleaned:
+            return None
+        try:
+            manifest = read_manifest(self.root / cleaned)
+        except (OSError, ValueError):
+            return None
+        return manifest if isinstance(manifest, dict) else None
 
     def download(self, backup_name: str, dest: Path, progress: Progress):
         backup_name = _clean_backup_name(backup_name)
@@ -1028,6 +1171,20 @@ class GDriveStorage:
             return backups
         except Exception:
             return []
+
+    def fetch_manifest(self, backup_name: str) -> Optional[dict]:
+        cleaned = _clean_backup_name(backup_name)
+        if not cleaned:
+            return None
+        try:
+            result = subprocess.run(
+                ["rclone", "cat", self._remote_path(f"{cleaned}/manifest.json")],
+                capture_output=True, text=True, check=True
+            )
+            manifest = json.loads(result.stdout)
+        except Exception:
+            return None
+        return manifest if isinstance(manifest, dict) else None
 
     def download(self, backup_name: str, dest: Path, progress: Progress):
         task = progress.add_task("[cyan]Downloading from Google Drive…", total=None)
@@ -1380,6 +1537,28 @@ class GitHubStorage:
                 "label": "",
             })
         return backups
+
+    def fetch_manifest(self, backup_name: str) -> Optional[dict]:
+        if not backup_name:
+            return None
+        release = self._get_release_by_tag(backup_name)
+        if not release:
+            return None
+        asset = next(
+            (a for a in (release.get("assets") or []) if a.get("name") == "manifest.json"), None
+        )
+        if not asset:
+            return None
+        import urllib.request
+        try:
+            req = urllib.request.Request(
+                self._asset_url(asset["id"]), headers=self._asset_headers()
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                manifest = json.loads(resp.read())
+        except Exception:
+            return None
+        return manifest if isinstance(manifest, dict) else None
 
     def download(self, backup_name: str, dest: Path, progress: Progress):
         import urllib.request
@@ -1818,7 +1997,308 @@ def cmd_backup(cfg: dict, label: str = ""):
          verified=None, storage=str(cfg.get("storage", "")))
 
 
-def cmd_restore(cfg: dict, backup_name: str = ""):
+_EXTRACT_LABELS = {"home": "Home", "usr_etc": "Config"}
+# Derived from BACKUP_ITEMS so a new rooted item cannot be silently skipped.
+_EXTRACT_KEYS = tuple(
+    (key, _EXTRACT_LABELS.get(key, key))
+    for key, _label, item_root in BACKUP_ITEMS
+    if item_root is not None
+)
+_RESTORE_STAGES = (
+    ("metadata", "Metadata"),
+    ("download", "Download"),
+    ("verify", "Verify"),
+) + tuple((f"extract:{key}", label) for key, label in _EXTRACT_KEYS) + (
+    ("packages", "Packages"),
+    ("cleanup", "Cleanup"),
+)
+_RESTORE_STAGE_TOTAL = len(_RESTORE_STAGES)
+
+
+def _restore_stage(stage_id: str, state: str) -> None:
+    for index, (sid, label) in enumerate(_RESTORE_STAGES, 1):
+        if sid == stage_id:
+            emit_stage(sid, label, state, index, _RESTORE_STAGE_TOTAL)
+            return
+
+
+def _restore_download(storage, name: str, tmp_dir: Path) -> Optional[Exception]:
+    """Run the download stage. Returns the failure instead of raising it."""
+    _restore_stage("download", "start")
+    try:
+        storage.download(name, tmp_dir, make_progress(unit="bytes"))
+    except Exception as exc:
+        _restore_stage("download", "failed")
+        return exc
+    _restore_stage("download", "complete")
+    return None
+
+
+def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
+
+    if yes:
+        emit("error",
+             message="restore does not accept --yes with --json-events.",
+             hint="Confirm the plan by typing RESTORE instead.",
+             exit_code=2)
+        sys.exit(2)
+
+    raw = str(backup_name or "").strip()
+    if not raw:
+        emit("error",
+             message="restore needs a backup name.",
+             hint="Pass --name with a backup from the list.",
+             exit_code=2)
+        sys.exit(2)
+    if _clean_backup_name(raw) != raw:
+        emit("error",
+             message="Invalid backup name.",
+             hint="Use a plain backup name without path separators.",
+             name=clean_text(raw, 200),
+             exit_code=2)
+        sys.exit(2)
+    name = raw
+
+    started = time.monotonic()
+    storage_name = str(cfg.get("storage") or "")
+    tmp_dir = _tmp_root() / f"restore_{name}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    cleaned = False
+    try:
+        _op_start("restore", target=name, name=name, storage=storage_name)
+        _RESTORE_PHASE.current = "metadata"
+
+        _restore_stage("metadata", "start")
+        storage = get_storage(cfg)
+        fetch = getattr(storage, "fetch_manifest", None)
+        manifest = fetch(name) if fetch else None
+        fallback = manifest is None
+        if fallback:
+            _emit_log("WARN",
+                      f"Could not fetch the manifest for {name} without the backup; "
+                      "downloading it first.")
+            failure = _restore_download(storage, name, tmp_dir)
+            if failure is not None:
+                _restore_stage("metadata", "failed")
+                _, message, hint = _explain(failure)
+                emit("error", message=clean_note(message), hint=clean_note(hint),
+                     exit_code=1)
+                sys.exit(1)
+            try:
+                manifest = read_manifest(tmp_dir)
+            except (OSError, ValueError):
+                manifest = None
+        if not _manifest_shape_ok(manifest):
+            _restore_stage("metadata", "failed")
+            emit("error",
+                 message="The backup manifest is missing or invalid.",
+                 hint="The backup may be corrupted or tampered with; create a new one.",
+                 exit_code=1)
+            sys.exit(1)
+        _restore_stage("metadata", "complete")
+
+        installed = get_installed_packages()
+        backup_pkgs = [clean_text(p, 200) for p in manifest.get("packages", [])
+                       if isinstance(p, str)]
+        diff_available = bool(installed)
+        to_install: list[str] = []
+        already_installed: list[str] = []
+        device_only: list[str] = []
+        if diff_available:
+            backup_set = set(backup_pkgs)
+            installed_set = set(installed)
+            to_install = sorted(backup_set - installed_set)
+            already_installed = sorted(backup_set & installed_set)
+            device_only = sorted(installed_set - backup_set)
+
+        files = manifest.get("files", {})
+        manifest_date = manifest.get("date")
+        if not isinstance(manifest_date, str):
+            manifest_date = ""
+        plan = {
+            "name": clean_text(name, 200),
+            "date": clean_text(manifest_date, 19),
+            "label": clean_text(_backup_label(manifest), 200),
+            "storage": clean_text(storage_name, 40),
+            "versions": {
+                "backup": clean_text(manifest.get("version") or "", 40),
+                "current": clean_text(VERSION, 40),
+            },
+            "packages": len(backup_pkgs),
+            "diff_available": diff_available,
+            "archives": [clean_text(info["archive"], 200) for info in files.values()],
+            "size": _backup_size(manifest),
+            "checksums": "pending",
+        }
+        if diff_available:
+            plan.update(to_install=len(to_install),
+                        already_installed=len(already_installed),
+                        device_only=len(device_only))
+        emit("plan", **plan)
+
+        for category, names in (("to_install", to_install),
+                                ("already_installed", already_installed),
+                                ("device_only", device_only)):
+            if not names:
+                continue
+            chunks = _chunk_names(names)
+            for part, chunk in enumerate(chunks, 1):
+                emit("package_diff", category=category, part=part, parts=len(chunks),
+                     packages=[clean_text(p, 200) for p in chunk])
+
+        sys.stderr.write("Type RESTORE to continue: ")
+        sys.stderr.flush()
+        if _read_confirm() != "RESTORE":
+            _RESTORE_PHASE.current = None
+            emit("cancelled", reason="declined")
+            return
+
+        if not fallback:
+            failure = _restore_download(storage, name, tmp_dir)
+            if failure is not None:
+                _, message, hint = _explain(failure)
+                emit("error", message=clean_note(message), hint=clean_note(hint),
+                     exit_code=1)
+                sys.exit(1)
+
+        _restore_stage("verify", "start")
+        all_ok = True
+        with make_progress(unit="items") as progress:
+            task = progress.add_task("Verifying archives…", total=len(files))
+            for info in files.values():
+                archive_name = info["archive"]
+                if _clean_backup_name(archive_name) != archive_name:
+                    all_ok = False
+                    emit("verify", state="failed",
+                         details=clean_text(f"{archive_name} unsafe archive name", 300))
+                    progress.advance(task)
+                    continue
+                archive = tmp_dir / archive_name
+                if not archive.exists():
+                    all_ok = False
+                    emit("verify", state="failed",
+                         details=clean_text(f"{archive_name} missing", 300))
+                    progress.advance(task)
+                    continue
+                digest = sha256(archive)
+                expected = info.get("checksum")
+                ok = bool(expected) and digest == expected
+                all_ok = all_ok and ok
+                emit("verify", state="ok" if ok else "failed",
+                     details=clean_text(f"{archive_name} {digest[:12]}", 300))
+                progress.advance(task)
+        if not all_ok:
+            _restore_stage("verify", "failed")
+            emit("error",
+                 message="Checksum verification failed; nothing was extracted.",
+                 hint="The backup is corrupted or was modified; create a new one.",
+                 exit_code=1)
+            sys.exit(1)
+        _restore_stage("verify", "complete")
+
+        autorun = _collect_autorun(files, tmp_dir)
+        emit("autorun", files=[clean_text(path, 300) for path in autorun])
+        if autorun:
+            sys.stderr.write("Type AUTORUN to replace these files: ")
+            sys.stderr.flush()
+            if _read_confirm() != "AUTORUN":
+                _RESTORE_PHASE.current = None
+                emit("cancelled", reason="declined")
+                return
+
+        # Files may be overwritten from here: an interrupt is no longer a clean cancel.
+        _RESTORE_PHASE.current = "protected"
+        archives_failed: list[str] = []
+        archives_ok = 0
+        allowed_roots = {}
+        expected_tops = {}
+        for item_key, _label, item_root in BACKUP_ITEMS:
+            if item_root is not None:
+                allowed_roots[item_key] = Path(item_root).resolve().parent
+                expected_tops[item_key] = Path(item_root).resolve().name
+
+        for key, label in _EXTRACT_KEYS:
+            stage_id = f"extract:{key}"
+            info = files.get(key)
+            if not isinstance(info, dict):
+                _restore_stage(stage_id, "skipped")
+                continue
+            _restore_stage(stage_id, "start")
+            archive_name = info.get("archive", "")
+            src_dir = allowed_roots.get(key)
+            if _clean_backup_name(archive_name) != archive_name or src_dir is None:
+                archives_failed.append(str(archive_name))
+                _restore_stage(stage_id, "failed")
+                _emit_log("WARN", f"Refused unsafe restore target for {key}: {archive_name!r}")
+                continue
+            try:
+                with make_progress(unit="items") as progress:
+                    task = progress.add_task(f"[cyan]{label}", total=None)
+
+                    def on_member(done, total, task=task, progress=progress):
+                        progress.update(task, total=total, completed=done)
+
+                    extract_archive(
+                        tmp_dir / archive_name, src_dir, archive_name, progress,
+                        expected_top=expected_tops.get(key),
+                        on_member=_throttled(on_member),
+                    )
+            except Exception as exc:
+                archives_failed.append(str(archive_name))
+                _restore_stage(stage_id, "failed")
+                _emit_log("WARN", f"Failed to extract {archive_name}: {exc}")
+                continue
+            archives_ok += 1
+            _restore_stage(stage_id, "complete")
+
+        # Unknown keys are not extracted but still count, so a tampered manifest cannot look clean.
+        for key, info in files.items():
+            if key in allowed_roots or not isinstance(info, dict):
+                continue
+            archives_failed.append(str(info.get("archive", key)))
+            _emit_log("WARN", f"Refused unknown manifest key: {key!r}")
+
+        _restore_stage("packages", "start")
+        packages_failed = install_packages(backup_pkgs, console)
+        _restore_stage("packages", "failed" if packages_failed else "complete")
+
+        _restore_stage("cleanup", "start")
+        try:
+            shutil.rmtree(tmp_dir)
+        except OSError as exc:
+            _emit_log("WARN", f"Could not remove the restore temp directory: {exc}")
+        cleaned = not tmp_dir.exists()
+        _restore_stage("cleanup", "complete" if cleaned else "failed")
+
+        _RESTORE_PHASE.current = None
+        emit("result",
+             ok=True,
+             name=clean_text(name, 200),
+             size=_backup_size(manifest),
+             verified=True,
+             packages=len(backup_pkgs),
+             packages_installed=len(backup_pkgs) - len(packages_failed),
+             packages_failed=[clean_text(p, 200) for p in packages_failed],
+             archives=archives_ok,
+             archives_failed=[clean_text(a, 200) for a in archives_failed],
+             warnings=bool(archives_failed or packages_failed or not cleaned),
+             restart_required=True,
+             duration_ms=int((time.monotonic() - started) * 1000))
+    except KeyboardInterrupt:
+        # Keep the phase so main can report an interrupt honestly.
+        raise
+    except BaseException:
+        _RESTORE_PHASE.current = None
+        raise
+    finally:
+        if not cleaned:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def cmd_restore(cfg: dict, backup_name: str = "", yes: bool = False):
+    if JSON_EVENTS:
+        return _cmd_restore_events(cfg, backup_name, yes)
+
     print_section("RESTORE", "Restoring your Termux environment from a backup")
 
     storage = get_storage(cfg)
@@ -1926,21 +2406,7 @@ def cmd_restore(cfg: dict, backup_name: str = ""):
         shutil.rmtree(tmp_dir, ignore_errors=True)
         return
 
-    scan_tops = {
-        item_key: Path(item_root).resolve().name
-        for item_key, _label, item_root in BACKUP_ITEMS
-        if item_root is not None and item_key in RESTORE_KEYS
-    }
-    autorun = []
-    for key, info in manifest.get("files", {}).items():
-        archive_name = info.get("archive", "")
-        if key not in scan_tops or _clean_backup_name(archive_name) != archive_name:
-            continue
-        archive_file = tmp_dir / archive_name
-        if not archive_file.exists():
-            continue
-        prefix_text = "~/" if key == "home" else "$PREFIX/etc/"
-        autorun.extend(prefix_text + rel for rel in scan_autorun(archive_file, key, scan_tops[key]))
+    autorun = _collect_autorun(manifest.get("files", {}), tmp_dir)
 
     if autorun:
         shown = "\n".join(f"  {_safe_meta(path, 120)}" for path in autorun[:12])
@@ -2019,6 +2485,7 @@ def cmd_restore(cfg: dict, backup_name: str = ""):
         padding=(0, 2),
     ))
     log("INFO", f"Restore completed from: {backup_name}")
+    return
 
 
 def cmd_list(cfg: dict):
@@ -2072,7 +2539,38 @@ def cmd_list(cfg: dict):
         console.print()
 
 
-def cmd_delete(cfg: dict, backup_name: str = ""):
+def _cmd_delete_events(cfg: dict, backup_name: str, yes: bool) -> None:
+    _require_yes("delete", yes)
+
+    raw = str(backup_name or "").strip()
+    if not raw:
+        emit("error",
+             message="delete needs a backup name.",
+             hint="Pass --name with a backup from the list.",
+             exit_code=2)
+        sys.exit(2)
+
+    name = _clean_backup_name(raw)
+    if not name or name != raw:
+        emit("error",
+             message="Invalid backup name.",
+             hint="Use a plain backup name without path separators.",
+             name=clean_text(raw, 200),
+             exit_code=2)
+        sys.exit(2)
+
+    storage_name = str(cfg.get("storage") or "")
+    _op_start("delete", target=name, name=name, storage=storage_name)
+    get_storage(cfg).delete_backup(name)
+    log("INFO", f"Deleted backup: {name}")
+    emit("result", ok=True, command="delete", name=clean_text(name, 200),
+         storage=clean_text(storage_name, 40), deleted=True)
+
+
+def cmd_delete(cfg: dict, backup_name: str = "", yes: bool = False):
+    if JSON_EVENTS:
+        return _cmd_delete_events(cfg, backup_name, yes)
+
     print_section("DELETE BACKUP", f"Storage: {cfg['storage'].upper()}")
 
     storage = get_storage(cfg)
@@ -2102,7 +2600,9 @@ def cmd_delete(cfg: dict, backup_name: str = ""):
     backup_name = cleaned_name
 
     console.print(f"\n  [bold red]Backup to be deleted:[/bold red] [white]{escape(backup_name)}[/white]")
-    if not Confirm.ask("  [bold red]Are you sure? This cannot be undone.[/bold red]", default=False):
+    if not yes and not Confirm.ask(
+        "  [bold red]Are you sure? This cannot be undone.[/bold red]", default=False
+    ):
         console.print("  [dim]Cancelled.[/dim]")
         return
 
@@ -2113,6 +2613,7 @@ def cmd_delete(cfg: dict, backup_name: str = ""):
     except Exception as e:
         console.print(f"\n  [red]✗ Failed to delete backup: {escape(str(e))}[/red]\n")
         log("ERROR", f"Delete failed for {backup_name}: {e}")
+    return
 
 
 def cmd_setup():
@@ -2464,7 +2965,24 @@ def cmd_logs(lines: int = 40):
             console.print(f"  [dim]{safe}[/dim]")
 
 
-def cmd_clear_logs():
+def _cmd_clear_logs_events(yes: bool) -> None:
+    _require_yes("clear-logs", yes)
+    _op_start("clear-logs", target=str(LOG_FILE))
+
+    if not LOG_FILE.exists():
+        emit("result", ok=True, command="clear-logs", freed=0, missing=True)
+        return
+
+    freed = LOG_FILE.stat().st_size
+    LOG_FILE.write_text("")
+    emit("result", ok=True, command="clear-logs", freed=freed, missing=False)
+    log("INFO", "Log file cleared by user")
+
+
+def cmd_clear_logs(yes: bool = False):
+    if JSON_EVENTS:
+        return _cmd_clear_logs_events(yes)
+
     print_section("CLEAR LOGS", str(LOG_FILE))
     if not LOG_FILE.exists():
         console.print("  [dim]Log file does not exist — nothing to clear.[/dim]\n")
@@ -2474,13 +2992,14 @@ def cmd_clear_logs():
     console.print(f"  Log file : [white]{LOG_FILE}[/white]")
     console.print(f"  Size     : [bold yellow]{human_size(size)}[/bold yellow]\n")
 
-    if not Confirm.ask("  [bold]Clear all log entries?[/bold]", default=False):
+    if not yes and not Confirm.ask("  [bold]Clear all log entries?[/bold]", default=False):
         console.print("  [dim]Cancelled.[/dim]\n")
         return
 
     LOG_FILE.write_text("")
-    console.print("\n  [bold green]✓ Log file cleared.[/bold green]\n")
     log("INFO", "Log file cleared by user")
+    console.print("\n  [bold green]✓ Log file cleared.[/bold green]\n")
+    return
 
 
 def dir_size(path: Path) -> int:
@@ -2614,7 +3133,47 @@ CACHE_TARGETS = [
 ]
 
 
-def cmd_clear_cache():
+def _cmd_clear_cache_events(yes: bool) -> None:
+    _require_yes("clear-cache", yes)
+    _op_start("clear-cache")
+
+    freed = 0
+    targets: list[str] = []
+    warnings = False
+    for label, path in CACHE_TARGETS:
+        if not path.exists():
+            continue
+        try:
+            size = dir_size(path)
+            failed = 0
+            for child in path.iterdir():
+                try:
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink(missing_ok=True)
+                except Exception:
+                    failed += 1
+            if failed:
+                # A label counts as success only when its whole directory is gone.
+                warnings = True
+                _emit_log("WARN", f"Failed to remove {failed} item(s) from {label}")
+                continue
+            freed += size
+            targets.append(label)
+            log("INFO", f"Cleared cache: {path} ({human_size(size)})")
+        except Exception as e:
+            warnings = True
+            _emit_log("WARN", f"Failed to clear {path}: {e}")
+
+    emit("result", ok=True, command="clear-cache", freed=freed,
+         targets=[clean_text(t, 200) for t in targets], warnings=warnings)
+
+
+def cmd_clear_cache(yes: bool = False):
+    if JSON_EVENTS:
+        return _cmd_clear_cache_events(yes)
+
     print_section("CLEAR CACHE", "Remove temporary and cached files")
 
     existing = []
@@ -2640,26 +3199,32 @@ def cmd_clear_cache():
     console.print(tbl)
     console.print(f"\n  Total reclaimable: [bold yellow]{human_size(total_size)}[/bold yellow]\n")
 
-    console.print("  [dim]Enter numbers to clear (comma-separated), or press Enter to select all:[/dim]")
-    raw_choice = Prompt.ask("  Target (e.g. 1,3 or Enter=all)", default="")
-    if raw_choice.strip():
-        try:
-            indices  = [int(x.strip()) - 1 for x in raw_choice.split(",") if x.strip()]
-            selected = [existing[i] for i in indices if 0 <= i < len(existing)]
-        except (ValueError, IndexError):
-            console.print("  [red]Invalid selection. Aborting.[/red]\n")
-            return
-    else:
+    if yes:
         selected = existing
+    else:
+        console.print(
+            "  [dim]Enter numbers to clear (comma-separated), or press Enter to select all:[/dim]"
+        )
+        raw_choice = Prompt.ask("  Target (e.g. 1,3 or Enter=all)", default="")
+        if raw_choice.strip():
+            try:
+                indices  = [int(x.strip()) - 1 for x in raw_choice.split(",") if x.strip()]
+                selected = [existing[i] for i in indices if 0 <= i < len(existing)]
+            except (ValueError, IndexError):
+                console.print("  [red]Invalid selection. Aborting.[/red]\n")
+                return
+        else:
+            selected = existing
 
     if not selected:
         console.print("  [yellow]No targets selected.[/yellow]\n")
         return
 
-    first = Confirm.ask("  [bold]Proceed with clearing cache?[/bold]", default=False)
-    if not first:
-        console.print("\n  [yellow]Aborted.[/yellow]\n")
-        return
+    if not yes:
+        first = Confirm.ask("  [bold]Proceed with clearing cache?[/bold]", default=False)
+        if not first:
+            console.print("\n  [yellow]Aborted.[/yellow]\n")
+            return
 
     console.print()
     console.print("  [bold yellow]The following will be permanently deleted:[/bold yellow]\n")
@@ -2667,10 +3232,12 @@ def cmd_clear_cache():
         console.print(f"    [red]✗[/red]  {label}  [dim]({human_size(size)})[/dim]")
     console.print()
 
-    second = Confirm.ask("  [bold red]Are you sure? This cannot be undone.[/bold red]", default=False)
-    if not second:
-        console.print("\n  [yellow]Aborted.[/yellow]\n")
-        return
+    if not yes:
+        second = Confirm.ask("  [bold red]Are you sure? This cannot be undone.[/bold red]",
+                             default=False)
+        if not second:
+            console.print("\n  [yellow]Aborted.[/yellow]\n")
+            return
 
     console.print()
 
@@ -2703,9 +3270,75 @@ def cmd_clear_cache():
 
     console.print()
     console.print(f"  [bold green]Done![/bold green] Freed approximately [bold]{human_size(cleared)}[/bold]\n")
+    return
 
 
-def cmd_export_config(output_path: str = ""):
+def _read_config_export(src: Path) -> dict:
+    """Read a config export and reject anything that is not a JSON object."""
+    if not src.exists():
+        raise UserError(str(src), hint="Check the path and try again.", title="File not found")
+
+    try:
+        with open(src) as f:
+            new_cfg = json.load(f)
+    except json.JSONDecodeError as e:
+        raise UserError(
+            f"{src}\nLine {e.lineno}, column {e.colno}: {e.msg}",
+            hint=("Make sure the file is a valid JSON export from "
+                  "[bold]termux-sync export-config[/bold]."),
+            title="Not a valid JSON file",
+        ) from e
+
+    if not isinstance(new_cfg, dict):
+        raise UserError(
+            f"{src}\nThe top level of the file must be a JSON object.",
+            hint=("Make sure the file is a valid JSON export from "
+                  "[bold]termux-sync export-config[/bold]."),
+            title="Not a valid config file",
+        )
+
+    return new_cfg
+
+
+def _apply_config_import(existing: dict, new_cfg: dict) -> None:
+    """Merge an import into the current config, keeping redacted secrets."""
+    for k, v in new_cfg.items():
+        if isinstance(v, str) and "REDACTED" in v:
+            continue
+        existing[k] = v
+
+    if existing.get("compression") not in ("gz", "bz2", "xz"):
+        existing["compression"] = "gz"
+
+
+def _cmd_import_config_events(input_path: str, yes: bool) -> None:
+    _require_yes("import-config", yes)
+
+    raw = str(input_path or "").strip()
+    if not raw:
+        emit("error",
+             message="import-config needs a config file path.",
+             hint="Pass the path to a JSON export.",
+             exit_code=2)
+        sys.exit(2)
+
+    src = Path(raw).expanduser()
+    # load_config registers the configured secrets, so the start event is scrubbed too.
+    # The source is validated after the start so a missing file still reports a first event.
+    existing = load_config()
+    _op_start("import-config", target=clean_text(short_path(src), 400))
+
+    new_cfg = _read_config_export(src)
+
+    _apply_config_import(existing, new_cfg)
+    save_config(existing)
+
+    emit("result", ok=True, command="import-config",
+         target=clean_text(short_path(src), 400))
+    log("INFO", f"Config imported from {src}")
+
+
+def cmd_export_config(output_path: str = "", yes: bool = False):
     print_section("EXPORT CONFIG", "Save configuration to a file")
 
     cfg = load_config()
@@ -2723,6 +3356,11 @@ def cmd_export_config(output_path: str = ""):
         )
 
     out = Path(output_path).expanduser()
+    if out.exists() and not yes:
+        if not Confirm.ask(f"  [bold]Overwrite {escape(str(out))}?[/bold]", default=False):
+            console.print("  [dim]Cancelled.[/dim]\n")
+            return
+
     with open(out, "w") as f:
         json.dump(safe_cfg, f, indent=2)
 
@@ -2731,46 +3369,31 @@ def cmd_export_config(output_path: str = ""):
     log("INFO", f"Config exported to {out}")
 
 
-def cmd_import_config(input_path: str = ""):
+def cmd_import_config(input_path: str = "", yes: bool = False):
+    if JSON_EVENTS:
+        return _cmd_import_config_events(input_path, yes)
+
     print_section("IMPORT CONFIG", "Load configuration from a file")
 
     if not input_path:
         input_path = Prompt.ask("  Path to config file")
 
     src = Path(input_path).expanduser()
-    if not src.exists():
-        raise UserError(str(src), hint="Check the path and try again.", title="File not found")
+    new_cfg = _read_config_export(src)
 
-    try:
-        with open(src) as f:
-            new_cfg = json.load(f)
-    except json.JSONDecodeError as e:
-        raise UserError(
-            f"{src}\nLine {e.lineno}, column {e.colno}: {e.msg}",
-            hint="Make sure the file is a valid JSON export from [bold]termux-sync export-config[/bold].",
-            title="Not a valid JSON file",
-        ) from e
-
-    if not isinstance(new_cfg, dict):
-        raise UserError(
-            f"{src}\nThe top level of the file must be a JSON object.",
-            hint="Make sure the file is a valid JSON export from [bold]termux-sync export-config[/bold].",
-            title="Not a valid config file",
-        )
+    if not yes and not Confirm.ask(
+        "  [bold]Overwrite the current configuration?[/bold]", default=False
+    ):
+        console.print("  [dim]Cancelled.[/dim]\n")
+        return
 
     existing = load_config()
-
-    for k, v in new_cfg.items():
-        if isinstance(v, str) and "REDACTED" in v:
-            continue
-        existing[k] = v
-
-    if existing.get("compression") not in ("gz", "bz2", "xz"):
-        existing["compression"] = "gz"
+    _apply_config_import(existing, new_cfg)
 
     save_config(existing)
     console.print(f"\n  [bold green]✓ Configuration imported from:[/bold green] [white]{src}[/white]\n")
     log("INFO", f"Config imported from {src}")
+    return
 
 
 # ───────────────────────── Command line ─────────────────────────
@@ -2804,6 +3427,7 @@ OPTIONS = [
     ("-n, --name NAME",   "Backup name to restore / delete"),
     ("--lines N",         "Lines to show in logs (default 40)"),
     ("--debug",           "Show the full traceback if something fails"),
+    ("-y, --yes",         "Skip destructive confirmations"),
     ("-v, --version",     "Print version and exit"),
     ("-h, --help",        "Show this help"),
 ]
@@ -2888,8 +3512,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--name",  "-n", default="")
     parser.add_argument("--lines", default=40, type=int)
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("-y", "--yes", action="store_true",
+                        help="skip confirmations for delete, clear-logs, clear-cache, import-config and export-config")
     parser.add_argument("--json-events", action="store_true",
-                        help="emit machine-readable JSON lines on stdout (list, logs, backup)")
+                        help="emit machine-readable JSON lines on stdout "
+                             "(list, logs, backup, restore, delete, clear-logs, "
+                             "clear-cache, import-config)")
     parser.add_argument("--version", "-v", action="store_true")
     parser.add_argument("--help", "-h", action="store_true")
     return parser
@@ -2940,22 +3568,29 @@ def main(argv=None):
         handlers = {
             "setup":         lambda: cmd_setup(),
             "backup":        lambda: cmd_backup(cfg, label=args.label),
-            "restore":       lambda: cmd_restore(cfg, backup_name=args.name),
+            "restore":       lambda: cmd_restore(cfg, backup_name=args.name, yes=args.yes),
             "list":          lambda: cmd_list(cfg),
-            "delete":        lambda: cmd_delete(cfg, backup_name=args.name),
+            "delete":        lambda: cmd_delete(cfg, backup_name=args.name, yes=args.yes),
             "schedule":      lambda: cmd_schedule(),
             "daemon":        lambda: cmd_daemon(cfg),
             "status":        lambda: cmd_status(cfg),
             "logs":          lambda: cmd_logs(args.lines),
-            "clear-logs":    lambda: cmd_clear_logs(),
+            "clear-logs":    lambda: cmd_clear_logs(yes=args.yes),
             "check":         lambda: cmd_check(args.target or ""),
-            "clear-cache":   lambda: cmd_clear_cache(),
-            "export-config": lambda: cmd_export_config(args.target or ""),
-            "import-config": lambda: cmd_import_config(args.target or ""),
+            "clear-cache":   lambda: cmd_clear_cache(yes=args.yes),
+            "export-config": lambda: cmd_export_config(args.target or "", yes=args.yes),
+            "import-config": lambda: cmd_import_config(args.target or "", yes=args.yes),
         }
         handlers[args.command]()
     except KeyboardInterrupt:
-        emit("cancelled", reason="interrupted")
+        if JSON_EVENTS and _RESTORE_PHASE.current == "protected":
+            emit("error",
+                 message=("Restore interrupted after extraction started; "
+                          "the environment may be partial."),
+                 hint="Check the restore result and rerun if needed.",
+                 exit_code=1)
+            sys.exit(1)
+        emit("cancelled", reason="user" if _RESTORE_PHASE.current else "interrupted")
         _abort()
     except Exception as exc:
         if JSON_EVENTS:

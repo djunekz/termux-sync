@@ -43,14 +43,14 @@ def test_list_emits_one_event_per_backup(json_mode, monkeypatch, capsys, local_c
     payloads = events(capsys)
     assert [p["event"] for p in payloads] == ["backup", "result"]
     backup = payloads[0]
-    assert backup["v"] == 1
+    assert backup["v"] == 2
     assert backup["name"] == "termux_backup_1"
     assert backup["packages"] == 2
     assert backup["size"] == 10
     assert backup["compression"] == "GZ"
     assert "\x1b" not in backup["label"] and "\n" not in backup["label"]
     assert "pwned" not in backup["label"]
-    assert payloads[1] == {"v": 1, "event": "result", "ok": True, "count": 1}
+    assert payloads[1] == {"v": 2, "event": "result", "ok": True, "count": 1}
 
 
 def test_line_breaking_and_bidi_characters_are_neutralised(json_mode, monkeypatch, capsys, local_cfg):
@@ -129,7 +129,7 @@ def test_logs_reports_an_empty_file(json_mode, monkeypatch, capsys, tmp_path):
     ts.cmd_logs()
 
     assert events(capsys) == [
-        {"v": 1, "event": "result", "ok": True, "count": 0},
+        {"v": 2, "event": "result", "ok": True, "count": 0},
     ]
 
 
@@ -215,7 +215,7 @@ def test_json_events_rejected_for_other_commands(capsys):
     saved_flag, saved_console = ts.JSON_EVENTS, ts.console
     try:
         with pytest.raises(SystemExit) as exit_info:
-            ts.main(["delete", "--json-events"])
+            ts.main(["status", "--json-events"])
     finally:
         ts.JSON_EVENTS, ts.console = saved_flag, saved_console
 
@@ -242,7 +242,7 @@ def test_list_without_backups_still_reports_a_result(json_mode, monkeypatch, cap
 
     ts.cmd_list(local_cfg)
 
-    assert events(capsys) == [{"v": 1, "event": "result", "ok": True, "count": 0}]
+    assert events(capsys) == [{"v": 2, "event": "result", "ok": True, "count": 0}]
 
 
 def test_logs_reports_a_missing_file(json_mode, monkeypatch, capsys, tmp_path):
@@ -251,7 +251,7 @@ def test_logs_reports_a_missing_file(json_mode, monkeypatch, capsys, tmp_path):
     ts.cmd_logs()
 
     assert events(capsys) == [
-        {"v": 1, "event": "result", "ok": True, "count": 0, "missing": True},
+        {"v": 2, "event": "result", "ok": True, "count": 0, "missing": True},
     ]
 
 
@@ -368,5 +368,5 @@ def test_main_emits_cancelled_on_interrupt(json_mode, monkeypatch, capsys):
         ts.JSON_EVENTS, ts.console = saved_flag, saved_console
 
     assert exit_info.value.code == 130
-    assert events(capsys)[-1] == {"v": 1, "event": "cancelled", "reason": "interrupted"}
+    assert events(capsys)[-1] == {"v": 2, "event": "cancelled", "reason": "interrupted"}
 

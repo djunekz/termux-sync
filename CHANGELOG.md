@@ -16,16 +16,33 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 ### Added
 - **`--json-events` for `list`, `logs` and `backup`.** stdout carries one JSON
   object per line (`start`, `backup`, `stage`, `progress`, `log`, `result`,
-  `error`, `cancelled`, protocol `v: 1`) and the Rich output moves to stderr,
+  `error`, `cancelled`, protocol `v: 2`) and the Rich output moves to stderr,
   so another program can drive termux-sync without scraping the terminal.
   Text that comes from storage or a log file has escape sequences, control
   characters and bidi overrides stripped, line/paragraph separators escaped,
   and credential-shaped strings plus the configured token and encryption
   password are redacted before they are emitted. A consumer that closes the
   pipe early no longer turns a backup into a traceback. The protocol is
-  documented in `docs/json-events.md`. Other
-  commands reject the flag for now. Interactive commands are unaffected when
-  the flag is absent.
+  documented in `docs/json-events.md`. The remaining
+  commands still reject the flag. Interactive commands are unaffected when the
+  flag is absent.
+- **Restore cockpit events.** `restore --json-events` streams `plan`,
+  `package_diff`, `verify`, an `autorun` list of files that run automatically,
+  staged progress with units and a final `result`. It waits for a typed
+  `RESTORE` confirmation on stdin, then after verification and an `autorun`
+  event waits for a second `AUTORUN` confirmation when auto-running files are
+  present (one JSON line, 4 KiB limit each). Declining either gate cancels
+  before extraction. Partial extraction or package failures are reported with
+  `warnings: true`; a checksum mismatch aborts before extraction. The event
+  protocol is now `v: 2`.
+- **Destructive commands accept `--yes` and emit events.** `delete`,
+  `clear-logs`, `clear-cache` and `import-config` now support `--json-events`
+  with `--yes`, emitting `start` and `result` (or `error`) so another program
+  can drive them. Without `--yes` in events mode they refuse and exit `2`
+  without changing anything.
+- **Two new overwrite prompts.** `import-config` asks before replacing
+  `config.json`, and `export-config` asks before overwriting an existing file.
+  Both are skipped by `--yes`.
 
 ### Removed
 - **The unused `usr_lib` backup item.** `backup` never created a `usr_lib` archive, so the entry was dead code.

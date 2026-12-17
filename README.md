@@ -170,11 +170,18 @@ Displays name, date, label, package count, compression, version, and total size 
 termux-sync list --json-events
 termux-sync logs --json-events
 termux-sync backup --json-events
+termux-sync restore --name termux_backup_20240415_143000 --json-events
+termux-sync delete --name termux_backup_20240415_143000 --yes --json-events
+termux-sync clear-logs --yes --json-events
+termux-sync clear-cache --yes --json-events
+termux-sync import-config ~/config-export.json --yes --json-events
 ```
 
 Writes one JSON object per line on stdout for other programs to consume; the
-human-readable output moves to stderr. See [docs/json-events.md](docs/json-events.md)
-for the protocol.
+human-readable output moves to stderr. `restore` streams a plan and waits for
+`{"confirm":"RESTORE"}` on stdin before overwriting anything. The destructive
+commands need `--yes`. See [docs/json-events.md](docs/json-events.md) for the
+protocol.
 
 ### Delete a backup
 
