@@ -9,23 +9,7 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
----
-
-## [1.3.11] - 2026-12-17
-
 ### Added
-- **`--json-events` for `list`, `logs` and `backup`.** stdout carries one JSON
-  object per line (`start`, `backup`, `stage`, `progress`, `log`, `result`,
-  `error`, `cancelled`, protocol `v: 2`) and the Rich output moves to stderr,
-  so another program can drive termux-sync without scraping the terminal.
-  Text that comes from storage or a log file has escape sequences, control
-  characters and bidi overrides stripped, line/paragraph separators escaped,
-  and credential-shaped strings plus the configured token and encryption
-  password are redacted before they are emitted. A consumer that closes the
-  pipe early no longer turns a backup into a traceback. The protocol is
-  documented in `docs/json-events.md`. The remaining
-  commands still reject the flag. Interactive commands are unaffected when the
-  flag is absent.
 - **Restore cockpit events.** `restore --json-events` streams `plan`,
   `package_diff`, `verify`, an `autorun` list of files that run automatically,
   staged progress with units and a final `result`. It waits for a typed
@@ -33,8 +17,7 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
   event waits for a second `AUTORUN` confirmation when auto-running files are
   present (one JSON line, 4 KiB limit each). Declining either gate cancels
   before extraction. Partial extraction or package failures are reported with
-  `warnings: true`; a checksum mismatch aborts before extraction. The event
-  protocol is now `v: 2`.
+  `warnings: true`; a checksum mismatch aborts before extraction.
 - **Destructive commands accept `--yes` and emit events.** `delete`,
   `clear-logs`, `clear-cache` and `import-config` now support `--json-events`
   with `--yes`, emitting `start` and `result` (or `error`) so another program
@@ -43,6 +26,37 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 - **Two new overwrite prompts.** `import-config` asks before replacing
   `config.json`, and `export-config` asks before overwriting an existing file.
   Both are skipped by `--yes`.
+
+### Changed
+- **The `--json-events` protocol is now `v: 2`.** Every event carries
+  `"v":2`, and `restore` adds the `autorun` event and the `AUTORUN`
+  confirmation. Consumers that check the protocol version, such as a TUI, must
+  accept `v: 2`. See `docs/json-events.md`.
+
+### Security
+- **`restore --json-events` now has the same auto-running files gate as
+  interactive restore.** Shell startup files, apt hooks and the other files
+  listed in 1.3.11 are emitted in an `autorun` event, and nothing is extracted
+  until a second `AUTORUN` confirmation arrives. Any other answer, EOF or
+  malformed input cancels the restore and removes the temporary files.
+
+---
+
+## [1.3.11] - 2026-12-17
+
+### Added
+- **`--json-events` for `list`, `logs` and `backup`.** stdout carries one JSON
+  object per line (`start`, `backup`, `stage`, `progress`, `log`, `result`,
+  `error`, `cancelled`, protocol `v: 1`) and the Rich output moves to stderr,
+  so another program can drive termux-sync without scraping the terminal.
+  Text that comes from storage or a log file has escape sequences, control
+  characters and bidi overrides stripped, line/paragraph separators escaped,
+  and credential-shaped strings plus the configured token and encryption
+  password are redacted before they are emitted. A consumer that closes the
+  pipe early no longer turns a backup into a traceback. The protocol is
+  documented in `docs/json-events.md`. Other
+  commands reject the flag for now. Interactive commands are unaffected when
+  the flag is absent.
 
 ### Removed
 - **The unused `usr_lib` backup item.** `backup` never created a `usr_lib` archive, so the entry was dead code.
