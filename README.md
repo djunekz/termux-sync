@@ -46,8 +46,8 @@ termux-sync captures your installed packages, home directory, and configuration 
 
 | Feature | Description |
 |---|---|
-| Full backup | Packages, home directory, `/usr/etc` config, shared libraries |
-| Full restore | Archive extraction and package reinstallation in one command |
+| Full backup | Packages, home directory, and `/usr/etc` config |
+| Full restore | Archive extraction and package reinstallation, with a confirmation before auto-running files are replaced |
 | Delete backup | Remove a specific backup from any storage backend |
 | Local storage | Save backups on-device or to any mounted path |
 | Google Drive | Upload and retrieve via rclone |
@@ -59,7 +59,7 @@ termux-sync captures your installed packages, home directory, and configuration 
 | Clear logs | Truncate the log file in one command |
 | Export config | Save configuration to a portable file (tokens redacted) |
 | Import config | Load configuration from a previously exported file |
-| Checksum verification | SHA-256 integrity check performed on every restore |
+| Checksum verification | SHA-256 check against corruption on every restore (not an authenticity check, see [Security](#security)) |
 | Rich terminal UI | Colored progress bars, tables, and status panels |
 | Persistent logging | Full log written to `~/.config/termux-sync/sync.log` |
 
@@ -153,8 +153,10 @@ termux-sync backup --label "before-new-phone"
 
 ```bash
 termux-sync restore                                          # interactive picker
-termux-sync restore --name termux_backup_20240415_143000    # restore specific backup
+termux-sync restore --name termux_backup_20240415_143000     # restore specific backup
 ```
+
+Before anything is extracted, restore lists the files in the backup that run automatically (shell startup files, SSH keys and config, apt and profile configuration) and asks for a separate confirmation. The prompt defaults to **No**, and declining cancels the restore before any file is written. Restore never replaces `~/.config/termux-sync`, so your current configuration and tokens are kept.
 
 ### List all backups
 
@@ -179,7 +181,10 @@ termux-sync import-config ~/config-export.json --yes --json-events
 
 Writes one JSON object per line on stdout for other programs to consume; the
 human-readable output moves to stderr. `restore` streams a plan and waits for
-`{"confirm":"RESTORE"}` on stdin before overwriting anything. The destructive
+`{"confirm":"RESTORE"}` on stdin. If the backup contains files that run
+automatically, it then emits an `autorun` event with the list and waits for a
+second `{"confirm":"AUTORUN"}` before anything is extracted; any other answer
+cancels. The event protocol is version 2. The destructive
 commands need `--yes`. See [docs/json-events.md](docs/json-events.md) for the
 protocol.
 
@@ -285,7 +290,7 @@ To run automatically when your device boots, install [Termux:Boot](https://f-dro
 
 ```bash
 cat ~/.termux/boot/termux-sync-daemon.sh   # view generated boot script
-termux-sync daemon &                        # or start the daemon manually
+termux-sync daemon &                       # or start the daemon manually
 ```
 
 ---
@@ -297,7 +302,8 @@ termux-sync daemon &                        # or start the daemon manually
 | Package list | `dpkg --get-selections` | All installed packages |
 | Home directory | `~` | Dotfiles, scripts, projects |
 | Termux config | `$PREFIX/etc` | sources.list, motd, and other config files |
-| Shared libraries | `$PREFIX/lib` | Libraries installed by Termux packages |
+
+Shared libraries in `$PREFIX/lib` are no longer backed up or restored. Packages are reinstalled from the package list instead. If an older backup contains a `usr_lib` archive, restore ignores it.
 
 The following paths are excluded from the home directory backup by default:
 
@@ -343,10 +349,10 @@ Location: `~/.config/termux-sync/config.json`
 | `github_branch` | `main` | Branch to push backups to |
 | `compression` | `gz` | Compression: `gz` (fast), `bz2` (balanced), `xz` (best) |
 | `exclude_patterns` | *(list)* | Paths excluded from home directory archive |
-
-Patterns are literal paths matched on whole path components, at any depth: `.cache` excludes `~/.cache` but not `~/notes.cache`. There is no wildcard support, so `*.log` matches nothing. A leading `./` is ignored.
 | `max_backups` | `5` | Maximum number of backups to keep before pruning |
 | `encrypt` | `false` | Enable archive encryption (planned feature) |
+
+Patterns in `exclude_patterns` are literal paths matched on whole path components, at any depth: `.cache` excludes `~/.cache` but not `~/notes.cache`. There is no wildcard support, so `*.log` matches nothing. A leading `./` is ignored.
 
 ---
 
@@ -376,7 +382,9 @@ backups/
     └── usr_etc.tar.gz      Termux config archive (/usr/etc)
 ```
 
-`manifest.json` records the termux-sync version, compression type, per-archive SHA-256 checksums, and source paths. The restore command reads this file to verify integrity before extracting anything.
+`manifest.json` records the termux-sync version, compression type, per-archive SHA-256 checksums, and source paths. The restore command reads this file to detect corrupted or incomplete archives before extracting anything.
+
+The checksum is stored next to the archive it covers, so it does not prove who created the backup. See [Security](#security).
 
 ---
 
@@ -403,7 +411,21 @@ termux-sync setup
 termux-sync restore
 ```
 
-The restore process verifies checksums, extracts the archives, and reinstalls all packages automatically. If the backup contains files that run automatically (shell startup files, SSH keys and config, apt and profile configuration), it lists them and asks again before replacing them.
+The restore process verifies checksums, lists any files that run automatically (shell startup files, SSH keys and config, apt and profile configuration) and asks for confirmation before replacing them, then extracts the archives and reinstalls all packages.
+
+---
+
+## Security
+
+Backups are **not authenticated** yet. The SHA-256 checksum in `manifest.json` detects accidental corruption, but anyone who can write to your backup storage can replace both the archive and the manifest. Treat a backup as trusted only if you alone can write to it.
+
+- Store backups only in locations that untrusted parties cannot write to: a private GitHub repository, a private Drive folder, or a local path only you control.
+- Do not restore backups from shared folders or from people you do not trust.
+- Read the list of auto-running files that restore shows, and answer **No** if anything looks unexpected.
+- Inspect `manifest.json` of a shared backup before running restore or delete.
+- Authenticated backups (encryption with a key that is not stored alongside the backup) are planned.
+
+Security fixes are described in the published [security advisories](https://github.com/djunekz/termux-sync/security/advisories). To report a vulnerability, follow [SECURITY.md](SECURITY.md) and use a private security advisory rather than a public issue.
 
 ---
 
@@ -412,9 +434,10 @@ The restore process verifies checksums, extracts the archives, and reinstalls al
 | Problem | Solution |
 |---|---|
 | `rclone not found` | Run `pkg install rclone` then `rclone config` to authenticate |
-| GitHub 401 error | Check that your token has the `repo` scope and has not expired |
+| GitHub 401 error | Check that the token has `Contents: Read and write` on the backup repository (or the `repo` scope for a classic token) and has not expired |
 | Archive too large | Add paths to `exclude_patterns` in `config.json`, or use `clear-cache` first |
 | Restore overwrites wrong path | Check the `source` field in the backup's `manifest.json` |
+| Restore cancelled before extracting | You answered No at the auto-running files prompt. Run restore again and answer Yes only if you trust the backup |
 | `termux-sync: command not found` | Run `tsctl install` or re-run `install.sh` |
 | Daemon does not start on boot | Verify Termux:Boot is installed from F-Droid and opened at least once |
 | GitHub upload fails on large backup | Add paths to `exclude_patterns` to reduce backup size |
@@ -439,6 +462,7 @@ termux-sync/
 ├── tsctl                   Control tool (install, updater, uninstall, status)
 ├── pyproject.toml          PyPI package configuration
 ├── CHANGELOG.md            Version history
+├── SECURITY.md             Security policy and how to report vulnerabilities
 ├── FAQ.md                  Frequently asked questions
 └── README.md               This file
 ```
