@@ -9,6 +9,10 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+---
+
+## [1.4.0] - 2026-12-17
+
 ### Added
 - **Restore cockpit events.** `restore --json-events` streams `plan`,
   `package_diff`, `verify`, an `autorun` list of files that run automatically,
