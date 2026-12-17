@@ -9,6 +9,10 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+---
+
+## [1.3.11] - 2026-12-17
+
 ### Added
 - **`--json-events` for `list`, `logs` and `backup`.** stdout carries one JSON
   object per line (`start`, `backup`, `stage`, `progress`, `log`, `result`,
