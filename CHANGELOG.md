@@ -16,7 +16,7 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 ### Added
 - **`--json-events` for `list`, `logs` and `backup`.** stdout carries one JSON
   object per line (`start`, `backup`, `stage`, `progress`, `log`, `result`,
-  `error`, `cancelled`, protocol `v: 1`) and the Rich output moves to stderr,
+  `error`, `cancelled`, protocol `v: 2`) and the Rich output moves to stderr,
   so another program can drive termux-sync without scraping the terminal.
   Text that comes from storage or a log file has escape sequences, control
   characters and bidi overrides stripped, line/paragraph separators escaped,
@@ -27,11 +27,14 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
   commands still reject the flag. Interactive commands are unaffected when the
   flag is absent.
 - **Restore cockpit events.** `restore --json-events` streams `plan`,
-  `package_diff`, `verify`, staged progress with units and a final `result`,
-  and waits for a typed `RESTORE` confirmation on stdin (one JSON line, 4 KiB
-  limit) before overwriting anything. Partial extraction or package failures
-  are reported with `warnings: true`; a checksum mismatch aborts before
-  extraction.
+  `package_diff`, `verify`, an `autorun` list of files that run automatically,
+  staged progress with units and a final `result`. It waits for a typed
+  `RESTORE` confirmation on stdin, then after verification and an `autorun`
+  event waits for a second `AUTORUN` confirmation when auto-running files are
+  present (one JSON line, 4 KiB limit each). Declining either gate cancels
+  before extraction. Partial extraction or package failures are reported with
+  `warnings: true`; a checksum mismatch aborts before extraction. The event
+  protocol is now `v: 2`.
 - **Destructive commands accept `--yes` and emit events.** `delete`,
   `clear-logs`, `clear-cache` and `import-config` now support `--json-events`
   with `--yes`, emitting `start` and `result` (or `error`) so another program

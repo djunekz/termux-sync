@@ -26,9 +26,11 @@ def no_package_install(monkeypatch):
     monkeypatch.setattr(ts, "install_packages", lambda pkg_list, console: [])
 
 
-def test_read_confirm_accepts_only_restore_and_cancel(monkeypatch):
+def test_read_confirm_accepts_known_words(monkeypatch):
     monkeypatch.setattr(ts.sys, "stdin", io.StringIO('  {"confirm":"RESTORE"}  \n'))
     assert ts._read_confirm() == "RESTORE"
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('  {"confirm":" AUTORUN "}  \n'))
+    assert ts._read_confirm() == "AUTORUN"
     monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"restore"}\n'))
     assert ts._read_confirm() is None
     monkeypatch.setattr(ts.sys, "stdin", io.StringIO(""))
@@ -178,7 +180,9 @@ def test_restore_events_plans_then_restores(termux_tree, local_cfg, json_mode, m
     backup = run_backup(local_cfg)
     capsys.readouterr()  # discard backup events
     (termux_tree / "home" / ".bashrc").write_text("tampered\n")
-    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"RESTORE"}\n'))
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO(
+        '{"confirm":"RESTORE"}\n{"confirm":"AUTORUN"}\n'
+    ))
     ts.cmd_restore(local_cfg, backup_name=backup["name"])
     payloads = events(capsys)
     kinds = [p["event"] for p in payloads]
@@ -194,6 +198,68 @@ def test_restore_events_plans_then_restores(termux_tree, local_cfg, json_mode, m
     assert (termux_tree / "home" / ".bashrc").read_text() == "alias ll='ls -l'\n"
 
 
+def test_restore_events_lists_autorun_files_after_verify(
+    termux_tree, local_cfg, json_mode, monkeypatch, capsys
+):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    (termux_tree / "home" / ".bashrc").write_text("tampered\n")
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO(
+        '{"confirm":"RESTORE"}\n{"confirm":"AUTORUN"}\n'
+    ))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    payloads = events(capsys)
+    assert all(p["v"] == 2 for p in payloads)
+    kinds = [p["event"] for p in payloads]
+    assert kinds.index("verify") < kinds.index("autorun") < kinds.index("result")
+    autorun = payloads[kinds.index("autorun")]
+    assert autorun["files"] == ["~/.bashrc"]
+    assert (termux_tree / "home" / ".bashrc").read_text() == "alias ll='ls -l'\n"
+
+
+@pytest.mark.parametrize("line", [
+    '{"confirm":"CANCEL"}\n',
+    '{"confirm":"RESTORE"}\n',
+    "not json\n",
+    "",
+])
+def test_restore_events_declined_autorun_extracts_nothing(
+    termux_tree, local_cfg, json_mode, monkeypatch, capsys, line
+):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    home = termux_tree / "home"
+    (home / ".bashrc").write_text("tampered\n")
+    (home / "projects" / "notes.txt").write_text("tampered notes\n")
+    (termux_tree / "usr" / "etc" / "motd").write_text("tampered motd\n")
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO(
+        '{"confirm":"RESTORE"}\n' + line
+    ))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    payloads = events(capsys)
+    assert [p["event"] for p in payloads].count("autorun") == 1
+    assert payloads[-1] == {"v": 2, "event": "cancelled", "reason": "declined"}
+    assert (home / ".bashrc").read_text() == "tampered\n"
+    assert (home / "projects" / "notes.txt").read_text() == "tampered notes\n"
+    assert (termux_tree / "usr" / "etc" / "motd").read_text() == "tampered motd\n"
+    assert not (ts._tmp_root() / f"restore_{backup['name']}").exists()
+
+
+def test_restore_events_autorun_accepts_only_autorun_word(
+    termux_tree, local_cfg, json_mode, monkeypatch, capsys
+):
+    backup = run_backup(local_cfg)
+    capsys.readouterr()  # discard backup events
+    (termux_tree / "home" / ".bashrc").write_text("tampered\n")
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO(
+        '{"confirm":"RESTORE"}\n{"confirm":"RESTORE"}\n'
+    ))
+    ts.cmd_restore(local_cfg, backup_name=backup["name"])
+    payloads = events(capsys)
+    assert payloads[-1] == {"v": 2, "event": "cancelled", "reason": "declined"}
+    assert (termux_tree / "home" / ".bashrc").read_text() == "tampered\n"
+
+
 def test_restore_events_decline_removes_temp(termux_tree, local_cfg, json_mode, monkeypatch, capsys):
     backup = run_backup(local_cfg)
     capsys.readouterr()  # discard backup events
@@ -201,7 +267,7 @@ def test_restore_events_decline_removes_temp(termux_tree, local_cfg, json_mode, 
     monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"CANCEL"}\n'))
     ts.cmd_restore(local_cfg, backup_name=backup["name"])
     payloads = events(capsys)
-    assert payloads[-1] == {"v": 1, "event": "cancelled", "reason": "declined"}
+    assert payloads[-1] == {"v": 2, "event": "cancelled", "reason": "declined"}
     assert (termux_tree / "home" / ".bashrc").read_text() == "tampered\n"
     assert not (ts._tmp_root() / f"restore_{backup['name']}").exists()
 
@@ -330,7 +396,7 @@ def test_restore_events_fallback_downloads_once_before_plan(
                if p["event"] == "log" and p["level"] == "WARN"]
     assert warn_at and warn_at[0] < plan_at
     assert not [i for i in download_at if i > plan_at]
-    assert payloads[-1] == {"v": 1, "event": "cancelled", "reason": "declined"}
+    assert payloads[-1] == {"v": 2, "event": "cancelled", "reason": "declined"}
 
 
 def test_restore_events_missing_backup(termux_tree, local_cfg, json_mode, monkeypatch, capsys):
@@ -365,7 +431,7 @@ def test_restore_events_gate_rejects_bad_input(
     monkeypatch.setattr(ts.sys, "stdin", io.StringIO(line))
     ts.cmd_restore(local_cfg, backup_name=backup["name"])
     payloads = events(capsys)
-    assert payloads[-1] == {"v": 1, "event": "cancelled", "reason": "declined"}
+    assert payloads[-1] == {"v": 2, "event": "cancelled", "reason": "declined"}
     assert not (ts._tmp_root() / f"restore_{backup['name']}").exists()
 
 
@@ -474,7 +540,9 @@ def test_restore_events_closed_stdout_after_gate(
             monkeypatch.setattr(ts.sys, "stdout", BrokenStdout())
             return line
 
-    monkeypatch.setattr(ts.sys, "stdin", BreakAfterGate('{"confirm":"RESTORE"}\n'))
+    monkeypatch.setattr(ts.sys, "stdin", BreakAfterGate(
+        '{"confirm":"RESTORE"}\n{"confirm":"AUTORUN"}\n'
+    ))
     ts.cmd_restore(local_cfg, backup_name=backup["name"])  # no traceback
     assert (termux_tree / "home" / ".bashrc").read_text() == "alias ll='ls -l'\n"
     assert not (ts._tmp_root() / f"restore_{backup['name']}").exists()
@@ -493,7 +561,9 @@ def test_restore_events_partial_extraction_warns(
         return real_extract(archive, dest, label, progress, **kwargs)
 
     monkeypatch.setattr(ts, "extract_archive", flaky)
-    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"RESTORE"}\n'))
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO(
+        '{"confirm":"RESTORE"}\n{"confirm":"AUTORUN"}\n'
+    ))
     ts.cmd_restore(local_cfg, backup_name=backup["name"])
     result = events(capsys)[-1]
     assert result["ok"] is True
@@ -508,7 +578,9 @@ def test_restore_events_partial_packages_warns(
     backup = run_backup(local_cfg)
     capsys.readouterr()  # discard backup events
     monkeypatch.setattr(ts, "install_packages", lambda pkg_list, console: ["python"])
-    monkeypatch.setattr(ts.sys, "stdin", io.StringIO('{"confirm":"RESTORE"}\n'))
+    monkeypatch.setattr(ts.sys, "stdin", io.StringIO(
+        '{"confirm":"RESTORE"}\n{"confirm":"AUTORUN"}\n'
+    ))
     ts.cmd_restore(local_cfg, backup_name=backup["name"])
     result = events(capsys)[-1]
     assert result["ok"] is True
@@ -527,7 +599,7 @@ def test_restore_interrupt_before_extraction_is_user(
     with pytest.raises(SystemExit) as exc:
         ts.main(["restore", "--name", "b1"])
     assert exc.value.code == 130
-    assert events(capsys)[-1] == {"v": 1, "event": "cancelled", "reason": "user"}
+    assert events(capsys)[-1] == {"v": 2, "event": "cancelled", "reason": "user"}
 
 
 def test_interrupt_outside_restore_is_interrupted(
@@ -541,4 +613,4 @@ def test_interrupt_outside_restore_is_interrupted(
     with pytest.raises(SystemExit) as exc:
         ts.main(["backup"])
     assert exc.value.code == 130
-    assert events(capsys)[-1] == {"v": 1, "event": "cancelled", "reason": "interrupted"}
+    assert events(capsys)[-1] == {"v": 2, "event": "cancelled", "reason": "interrupted"}

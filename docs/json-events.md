@@ -32,8 +32,8 @@ on stderr. Nothing is written to stdout in that case.
 The destructive commands (`delete`, `clear-logs`, `clear-cache`,
 `import-config`) refuse events mode without `--yes`: they emit an `error` event
 and exit `2` before changing anything. `restore` accepts the global `--yes`
-flag, but in events mode it refuses it, because the typed confirmation on
-stdin is the only gate. Commands where `--yes` means nothing accept and ignore
+flag, but in events mode it refuses it, because the typed confirmations on
+stdin are the gates. Commands where `--yes` means nothing accept and ignore
 it, so `logs --yes` still exits `0`.
 
 ## Envelope
@@ -42,7 +42,7 @@ Every line is a complete JSON object with at least:
 
 | Field   | Type   | Meaning                                     |
 | ------- | ------ | ------------------------------------------- |
-| `v`     | number | Protocol version. Currently `1`.            |
+| `v`     | number | Protocol version. Currently `2`.            |
 | `event` | string | Event kind, see below.                      |
 
 Consumers must ignore unknown fields and unknown event kinds so later
@@ -59,7 +59,7 @@ commands. Destructive commands emit it only after `--yes` and target validation
 have passed; a refusal emits just an `error`.
 
 ```json
-{"v":1,"event":"start","command":"restore","target":"termux_backup_20261210_041500","name":"termux_backup_20261210_041500","storage":"github"}
+{"v":2,"event":"start","command":"restore","target":"termux_backup_20261210_041500","name":"termux_backup_20261210_041500","storage":"github"}
 ```
 
 | Field     | Type   | Meaning                                                        |
@@ -84,7 +84,7 @@ One entry of the backup list. Emitted by `list`, once per backup, before the
 final `result`.
 
 ```json
-{"v":1,"event":"backup","name":"termux_backup_20261210_041500","date":"2026-12-10T04:15:00","label":"before-upgrade","packages":1947,"size":23940169772,"version":"1.3.10","compression":"GZ"}
+{"v":2,"event":"backup","name":"termux_backup_20261210_041500","date":"2026-12-10T04:15:00","label":"before-upgrade","packages":1947,"size":23940169772,"version":"1.3.10","compression":"GZ"}
 ```
 
 | Field         | Type   | Meaning                                        |
@@ -103,10 +103,10 @@ refuses to display it.
 ### `plan`
 
 Restore only. Emitted after the manifest is read and before the confirmation
-gate. Checksums have not run yet.
+gates. Checksums have not run yet.
 
 ```json
-{"v":1,"event":"plan","name":"termux_backup_20261210_041500","date":"2026-12-10T04:15:00","label":"before-upgrade","storage":"local","versions":{"backup":"1.3.10","current":"1.3.11"},"packages":1947,"to_install":120,"already_installed":1827,"device_only":210,"diff_available":true,"archives":["home.tar.gz","usr_etc.tar.gz"],"size":23940169772,"checksums":"pending"}
+{"v":2,"event":"plan","name":"termux_backup_20261210_041500","date":"2026-12-10T04:15:00","label":"before-upgrade","storage":"local","versions":{"backup":"1.3.10","current":"1.3.11"},"packages":1947,"to_install":120,"already_installed":1827,"device_only":210,"diff_available":true,"archives":["home.tar.gz","usr_etc.tar.gz"],"size":23940169772,"checksums":"pending"}
 ```
 
 | Field               | Type   | Meaning                                               |
@@ -127,10 +127,10 @@ gate. Checksums have not run yet.
 
 ### `package_diff`
 
-Restore only. Emitted between `plan` and the gate.
+Restore only. Emitted between `plan` and the first gate.
 
 ```json
-{"v":1,"event":"package_diff","category":"to_install","part":1,"parts":2,"packages":["pkg-a","pkg-b"]}
+{"v":2,"event":"package_diff","category":"to_install","part":1,"parts":2,"packages":["pkg-a","pkg-b"]}
 ```
 
 - Categories: `to_install`, `already_installed`, `device_only`.
@@ -144,28 +144,48 @@ Restore only. Emitted between `plan` and the gate.
 The diff is informational. Restore reinstalls every package from the manifest,
 including already-installed ones, and never uninstalls device-only packages.
 
-### Restore confirmation gate
+### Restore confirmation gates
 
 Restore requires `--name` in events mode: a missing name emits `error` and
 exits `2`. The human path keeps its interactive picker.
 
-After `plan` and the `package_diff` chunks, restore waits for exactly one line
-on stdin. A short prompt, `Type RESTORE to continue:`, is written to stderr
-only, so a human running the CLI sees instructions while stdout stays protocol
-only. There is no timeout; the consumer owns cancellation and cancels by
-signal.
+Restore has two confirmation gates. Both read exactly one line from stdin. A
+short prompt is written to stderr only, so a human running the CLI sees
+instructions while stdout stays protocol only. There is no timeout; the
+consumer owns cancellation and cancels by signal.
 
-The line is a JSON object with a `confirm` field:
+#### First gate: RESTORE
+
+After `plan` and the `package_diff` chunks, restore prompts
+`Type RESTORE to continue:` and waits for a JSON object with a `confirm`
+field:
 
 ```json
 {"confirm":"RESTORE"}
 ```
 
 - `RESTORE`, after trimming surrounding whitespace and matching
-  case-sensitively, proceeds with verification and extraction.
-- `CANCEL`, EOF, malformed JSON, a non-object, a missing `confirm` field, or a
-  line over 4 KiB emits `cancelled` with reason `declined`, removes temporary
-  files and exits `0`.
+  case-sensitively, proceeds with verification and the auto-run check.
+- `CANCEL`, `AUTORUN`, EOF, malformed JSON, a non-object, a missing `confirm`
+  field, or a line over 4 KiB emits `cancelled` with reason `declined`,
+  removes temporary files and exits `0`.
+
+#### Second gate: AUTORUN
+
+After verification, restore emits the `autorun` event. When its `files` array
+is non-empty, restore prompts `Type AUTORUN to replace these files:` and waits
+for a second JSON line:
+
+```json
+{"confirm":"AUTORUN"}
+```
+
+- `AUTORUN`, after trimming surrounding whitespace and matching
+  case-sensitively, proceeds with extraction.
+- `CANCEL`, `RESTORE`, EOF, malformed JSON, a non-object, a missing `confirm`
+  field, or a line over 4 KiB emits `cancelled` with reason `declined`,
+  removes temporary files and exits `0` before anything is extracted.
+- When `autorun.files` is empty, the second gate is skipped.
 
 ### `verify`
 
@@ -173,7 +193,7 @@ Restore only. Emitted once per archive after confirmation and before
 extraction.
 
 ```json
-{"v":1,"event":"verify","state":"ok","details":"home.tar.gz a1b2c3d4e5f6"}
+{"v":2,"event":"verify","state":"ok","details":"home.tar.gz a1b2c3d4e5f6"}
 ```
 
 | Field     | Type   | Meaning                                  |
@@ -183,13 +203,31 @@ extraction.
 
 Any `failed` verify aborts the restore before extraction.
 
+### `autorun`
+
+Restore only. Emitted once after verification and before extraction. Lists
+the files in the backup that run automatically: shell startup files, SSH
+authorized keys and config, Termux boot scripts, apt config and hooks, and
+`$PREFIX/etc` profile files.
+
+```json
+{"v":2,"event":"autorun","files":["~/.bashrc","$PREFIX/etc/apt/apt.conf.d/99x"]}
+```
+
+| Field   | Type  | Meaning                                                        |
+| ------- | ----- | -------------------------------------------------------------- |
+| `files` | array | Sanitized paths prefixed with `~/` for home or `$PREFIX/etc/`. |
+
+The event is always emitted; `files` is empty when none were found. A non-empty
+list requires the `AUTORUN` confirmation gate before extraction.
+
 ### `stage`
 
 A step of a multi-step operation moves state. Emitted by `backup` and
 `restore`.
 
 ```json
-{"v":1,"event":"stage","id":"archive","label":"Archiving directories","state":"start","index":2,"total":4}
+{"v":2,"event":"stage","id":"archive","label":"Archiving directories","state":"start","index":2,"total":4}
 ```
 
 | Field   | Type   | Meaning                                              |
@@ -211,12 +249,12 @@ A restore that reaches extraction announces every stage in this table:
 | `verify`          | Verify   | 15     |
 | `extract:home`    | Home     | 20     |
 | `extract:usr_etc` | Config   | 5      |
-| `extract:usr_lib` | Libs     | 5      |
 | `packages`        | Packages | 28     |
 | `cleanup`         | Cleanup  | 5      |
 
-A declined gate returns after the plan, and a failed verify exits before
-extraction, so later stages are never announced in those cases. A stage that
+A declined first gate returns after the plan, and a failed verify or a
+declined auto-run gate stops before extraction, so later stages are never
+announced in those cases. A stage that
 will not run, such as an `extract:*` key missing from the manifest, is still
 announced with `state: "skipped"`. When the manifest had to be downloaded
 before the plan, `download` is announced with `start` and `complete` before
@@ -231,7 +269,7 @@ Progress inside the active stage. Emitted while archiving, uploading,
 downloading, verifying, extracting and reinstalling packages.
 
 ```json
-{"v":1,"event":"progress","stage":"archive","current":31457280,"total":91234567,"detail":"Home directory (~)"}
+{"v":2,"event":"progress","stage":"archive","current":31457280,"total":91234567,"detail":"Home directory (~)"}
 ```
 
 | Field    | Type           | Meaning                                   |
@@ -260,7 +298,7 @@ an error, and must tolerate `current` going backwards when a new task starts.
 One log line produced during the operation.
 
 ```json
-{"v":1,"event":"log","level":"INFO","message":"[2026-12-10 04:15:02] [INFO] Collected 1947 packages"}
+{"v":2,"event":"log","level":"INFO","message":"[2026-12-10 04:15:02] [INFO] Collected 1947 packages"}
 ```
 
 | Field     | Type   | Meaning                                |
@@ -276,7 +314,7 @@ does not have to parse the file format itself.
 The operation finished. Exactly one `result` per successful command.
 
 ```json
-{"v":1,"event":"result","ok":true,"name":"termux_backup_20261210_041500","size":91234567,"packages":1947,"archives":2,"verified":null,"storage":"local"}
+{"v":2,"event":"result","ok":true,"name":"termux_backup_20261210_041500","size":91234567,"packages":1947,"archives":2,"verified":null,"storage":"local"}
 ```
 
 | Field          | Type           | Meaning                                            |
@@ -298,7 +336,7 @@ checksums.
 #### Restore result
 
 ```json
-{"v":1,"event":"result","ok":true,"name":"termux_backup_20261210_041500","size":23940169772,"verified":true,"packages":1947,"packages_installed":1940,"packages_failed":["pkg-x"],"archives":3,"archives_failed":[],"warnings":true,"restart_required":true,"duration_ms":812345}
+{"v":2,"event":"result","ok":true,"name":"termux_backup_20261210_041500","size":23940169772,"verified":true,"packages":1947,"packages_installed":1940,"packages_failed":["pkg-x"],"archives":3,"archives_failed":[],"warnings":true,"restart_required":true,"duration_ms":812345}
 ```
 
 | Field                | Type   | Meaning                            |
@@ -322,10 +360,10 @@ Exit code is `0` when the restore completes, including partial completion with
 #### Destructive command results
 
 ```json
-{"v":1,"event":"result","ok":true,"command":"delete","name":"termux_backup_1","storage":"github","deleted":true}
-{"v":1,"event":"result","ok":true,"command":"clear-logs","freed":20480,"missing":false}
-{"v":1,"event":"result","ok":true,"command":"clear-cache","freed":1073741824,"targets":["~/.cache","~/.npm"],"warnings":false}
-{"v":1,"event":"result","ok":true,"command":"import-config","target":"~/config-export.json"}
+{"v":2,"event":"result","ok":true,"command":"delete","name":"termux_backup_1","storage":"github","deleted":true}
+{"v":2,"event":"result","ok":true,"command":"clear-logs","freed":20480,"missing":false}
+{"v":2,"event":"result","ok":true,"command":"clear-cache","freed":1073741824,"targets":["~/.cache","~/.npm"],"warnings":false}
+{"v":2,"event":"result","ok":true,"command":"import-config","target":"~/config-export.json"}
 ```
 
 | Command         | Extra fields                 |
@@ -347,7 +385,7 @@ values containing `REDACTED`, matching the current behavior.
 The operation failed. The process exits non-zero after this event.
 
 ```json
-{"v":1,"event":"error","message":"Upload failed: the repository was not found.","hint":"Check the repository name in termux-sync setup.","exit_code":1}
+{"v":2,"event":"error","message":"Upload failed: the repository was not found.","hint":"Check the repository name in termux-sync setup.","exit_code":1}
 ```
 
 | Field       | Type   | Meaning                          |
@@ -359,15 +397,15 @@ The operation failed. The process exits non-zero after this event.
 ### `cancelled`
 
 The operation stopped without completing. Emitted before exit `130`, or with
-exit `0` when the restore gate declined.
+exit `0` when a restore gate declined.
 
 ```json
-{"v":1,"event":"cancelled","reason":"declined"}
+{"v":2,"event":"cancelled","reason":"declined"}
 ```
 
 | Reason        | When                                                       |
 | ------------- | ---------------------------------------------------------- |
-| `declined`    | Restore gate received CANCEL, EOF or bad input. Exits `0`.          |
+| `declined`    | A restore gate received CANCEL, EOF or bad input. Exits `0`.        |
 | `user`        | `Ctrl+C` during restore, before extraction started. Exits `130`.    |
 | `interrupted` | `Ctrl+C` in any other command. Exits `130`.                         |
 
@@ -401,7 +439,8 @@ environment may be partial.` and exits `1`.
    tokens are replaced with `[redacted]` in emitted text, and the configured
    `github_token` and `encrypt_password` values are removed verbatim.
 5. **No schema change without discussion.** Fields may be added; existing
-   fields keep their meaning inside protocol version `1`.
+   fields keep their meaning inside protocol version `2`, and incompatible
+   changes require a version bump.
 
 ## Example consumer
 

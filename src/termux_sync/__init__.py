@@ -193,7 +193,7 @@ ISSUES_URL = "https://github.com/djunekz/termux-sync/issues"
 # Human output keeps its Rich styling, moved to stderr so a reader can parse
 # stdout without filtering. The protocol is documented in docs/json-events.md.
 JSON_EVENTS      = False
-EVENT_PROTOCOL   = 1
+EVENT_PROTOCOL   = 2
 EVENT_COMMANDS   = ("list", "logs", "backup", "restore", "delete", "clear-logs",
                     "clear-cache", "import-config")
 
@@ -301,15 +301,15 @@ def emit_stage(stage_id: str, label: str, state: str, index: int = 0, total: int
          index=index, total=total)
 
 
-CONFIRM_WORDS = ("RESTORE", "CANCEL")
+CONFIRM_WORDS = ("RESTORE", "AUTORUN", "CANCEL")
 
 
 def _read_confirm(max_bytes: int = 4096) -> Optional[str]:
     """Read one confirmation line from stdin and return its exact answer.
 
     The TUI writes a single JSON line and leaves the pipe open, so exactly one
-    line is read. Anything that is not RESTORE or CANCEL yields None, which
-    callers treat as a refusal."""
+    line is read. Anything that is not RESTORE, AUTORUN or CANCEL yields None,
+    which callers treat as a refusal."""
     try:
         line = sys.stdin.readline(max_bytes + 1)
     except (OSError, ValueError):
@@ -952,6 +952,28 @@ def scan_autorun(archive_path: Path, key: str, expected_top: str | None) -> list
     except (tarfile.TarError, OSError, EOFError):
         pass
     return found
+
+
+def _collect_autorun(files: dict, tmp_dir: Path) -> list[str]:
+    """List auto-running files in the archives that restore is willing to extract."""
+    scan_tops = {
+        item_key: Path(item_root).resolve().name
+        for item_key, _label, item_root in BACKUP_ITEMS
+        if item_root is not None and item_key in RESTORE_KEYS
+    }
+    autorun = []
+    for key, info in files.items():
+        if not isinstance(info, dict):
+            continue
+        archive_name = info.get("archive", "")
+        if key not in scan_tops or _clean_backup_name(archive_name) != archive_name:
+            continue
+        archive_file = tmp_dir / archive_name
+        if not archive_file.exists():
+            continue
+        prefix_text = "~/" if key == "home" else "$PREFIX/etc/"
+        autorun.extend(prefix_text + rel for rel in scan_autorun(archive_file, key, scan_tops[key]))
+    return autorun
 
 
 def extract_archive(
@@ -1975,7 +1997,7 @@ def cmd_backup(cfg: dict, label: str = ""):
          verified=None, storage=str(cfg.get("storage", "")))
 
 
-_EXTRACT_LABELS = {"home": "Home", "usr_etc": "Config", "usr_lib": "Libs"}
+_EXTRACT_LABELS = {"home": "Home", "usr_etc": "Config"}
 # Derived from BACKUP_ITEMS so a new rooted item cannot be silently skipped.
 _EXTRACT_KEYS = tuple(
     (key, _EXTRACT_LABELS.get(key, key))
@@ -2173,6 +2195,16 @@ def _cmd_restore_events(cfg: dict, backup_name: str, yes: bool) -> None:
                  exit_code=1)
             sys.exit(1)
         _restore_stage("verify", "complete")
+
+        autorun = _collect_autorun(files, tmp_dir)
+        emit("autorun", files=[clean_text(path, 300) for path in autorun])
+        if autorun:
+            sys.stderr.write("Type AUTORUN to replace these files: ")
+            sys.stderr.flush()
+            if _read_confirm() != "AUTORUN":
+                _RESTORE_PHASE.current = None
+                emit("cancelled", reason="declined")
+                return
 
         # Files may be overwritten from here: an interrupt is no longer a clean cancel.
         _RESTORE_PHASE.current = "protected"
@@ -2374,21 +2406,7 @@ def cmd_restore(cfg: dict, backup_name: str = "", yes: bool = False):
         shutil.rmtree(tmp_dir, ignore_errors=True)
         return
 
-    scan_tops = {
-        item_key: Path(item_root).resolve().name
-        for item_key, _label, item_root in BACKUP_ITEMS
-        if item_root is not None and item_key in RESTORE_KEYS
-    }
-    autorun = []
-    for key, info in manifest.get("files", {}).items():
-        archive_name = info.get("archive", "")
-        if key not in scan_tops or _clean_backup_name(archive_name) != archive_name:
-            continue
-        archive_file = tmp_dir / archive_name
-        if not archive_file.exists():
-            continue
-        prefix_text = "~/" if key == "home" else "$PREFIX/etc/"
-        autorun.extend(prefix_text + rel for rel in scan_autorun(archive_file, key, scan_tops[key]))
+    autorun = _collect_autorun(manifest.get("files", {}), tmp_dir)
 
     if autorun:
         shown = "\n".join(f"  {_safe_meta(path, 120)}" for path in autorun[:12])
