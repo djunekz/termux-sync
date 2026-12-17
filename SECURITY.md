@@ -53,3 +53,25 @@ If you use GitHub as a storage backend, ensure the repository is private. A publ
 If you use local storage, ensure the backup path is on a storage volume that is not accessible to other applications.
 
 Encryption support is planned for a future release. Until then, treat your backups with the same sensitivity as the data they contain.
+
+---
+
+## Restoring a Backup
+
+A restore trusts the backup it is given. The SHA-256 checksums in `manifest.json` detect a damaged or incomplete upload, but they are stored next to the archives, so they do not show who made the backup. Anyone who can write to your backup storage (a collaborator on the GitHub repository, someone with access to the shared Google Drive folder, or another app that can write to the local backup folder) can replace an archive together with its manifest, and the checksum will still match. Authenticating a backup needs a key that is not stored with it, and that is planned together with encryption.
+
+To limit what a backup written by someone else can do, restore:
+
+- extracts only the `home` and `usr_etc` archives and refuses any other key in the manifest;
+- never uses the `source` field of the manifest to choose a destination;
+- skips archive entries that use absolute paths, `..`, or links that point outside the destination;
+- never replaces `~/.config/termux-sync`, where the configuration and token live;
+- lists the files that run automatically (shell startup files, `~/.ssh/authorized_keys`, `~/.ssh/config`, `~/.termux/boot`, `$PREFIX/etc/apt`, `$PREFIX/etc/profile` and `$PREFIX/etc/profile.d`) and asks before replacing them. The prompt defaults to No, and declining cancels the restore before anything is extracted.
+
+Restoring still runs `pkg install` for the packages in the manifest, and the files you approve in the prompt above replace your own. If the list contains files you do not recognise, cancel the restore and check who has write access to the backup storage.
+
+Recommendations:
+
+- Keep the backup repository, Drive folder or local folder private, and do not give write access to anyone you do not trust.
+- Use a fine-grained GitHub token that is limited to the backup repository.
+- Read the list of files that run automatically instead of answering yes by habit.
