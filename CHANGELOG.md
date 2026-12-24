@@ -11,6 +11,23 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [1.4.1] - 2026-12-24
+
+### Security
+- Links in a backup can no longer get around the restore protections. Restore
+  now checks where each entry really lands, not only its name. A symbolic or
+  hard link can no longer replace an auto-running file without it being listed
+  in the prompt, change or expose `~/.config/termux-sync`, or point outside the
+  folder being restored.
+- A hard link is restored only when its target is an existing regular file.
+
+### Changed
+- Restore skips, with a warning, links that reach an auto-running path or
+  `~/.config/termux-sync`. This includes a symbolic link in place of a parent
+  folder such as `~/.termux`, `~/.ssh` or `~/.config`.
+
+---
+
 ## [1.4.0] - 2026-12-17
 
 ### Added

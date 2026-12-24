@@ -56,7 +56,7 @@ except ImportError:
     )
     sys.exit(1)
 
-VERSION       = "1.4.0"
+VERSION       = "1.4.1"
 APP_NAME      = "termux-sync"
 CONFIG_DIR    = Path.home() / ".config" / APP_NAME
 CONFIG_FILE   = CONFIG_DIR / "config.json"
@@ -939,6 +939,40 @@ def _autorun_match(key: str, rel_parts: tuple) -> str | None:
     return None
 
 
+def _touches(entries, rel_parts: tuple, is_symlink: bool) -> bool:
+    rel = "/".join(rel_parts)
+    for entry in entries:
+        if rel == entry or rel.startswith(entry + "/"):
+            return True
+        if is_symlink and (not rel or entry.startswith(rel + "/")):
+            return True
+    return False
+
+
+def _paths_reached(member: tarfile.TarInfo, dest_path: Path, jail: Path) -> list:
+    path = dest_path / member.name
+    if member.issym() or member.islnk():
+        spot = path.parent.resolve() / path.name
+        base = dest_path if member.islnk() else spot.parent
+        reached = [(spot, member.issym())]
+        for linkname in {member.linkname, os.path.normpath(member.linkname)}:
+            if member.islnk():
+                source = base / linkname
+                if source.is_symlink() or not source.is_file():
+                    raise ValueError(
+                        f"Hard link target is not a regular file: {member.name!r} -> {member.linkname!r}"
+                    )
+            reached.append(((base / linkname).resolve(), False))
+    else:
+        reached = [(path.resolve(), False)]
+    result = []
+    for spot, is_symlink in reached:
+        if not _within(spot, jail):
+            raise ValueError(f"Archive entry escapes {jail.name!r}: {member.name!r}")
+        result.append((spot.relative_to(jail).parts, is_symlink))
+    return result
+
+
 def scan_autorun(archive_path: Path, key: str, expected_top: str | None) -> list[str]:
     found: list[str] = []
     try:
@@ -990,6 +1024,15 @@ def extract_archive(
 
     has_data_filter = hasattr(tarfile, "data_filter")
 
+    jail = (dest_path / expected_top if expected_top else dest_path).resolve()
+    autorun_key = ""
+    autorun_entries: tuple = ()
+    for item_key, _label, item_root in BACKUP_ITEMS:
+        if item_root is not None and Path(item_root).resolve() == jail:
+            autorun_key = item_key
+            autorun_entries = AUTORUN_PATHS.get(item_key, ())
+    state_entries = ("/".join(APP_STATE_DIR),)
+
     with tarfile.open(archive_path, "r:*") as tf:
         members = tf.getmembers()
         total = len(members)
@@ -997,13 +1040,25 @@ def extract_archive(
             try:
                 _safe_extract_member(member, dest_path)
                 _check_member_root(member, dest_path, expected_top)
-            except ValueError as e:
+                reached = _paths_reached(member, dest_path, jail)
+            except (ValueError, OSError, RuntimeError) as e:
                 log("WARNING", f"Skipped unsafe archive member during restore: {e}")
                 notify(index, total)
                 continue
 
-            if _member_rel_parts(member.name, expected_top)[:2] == APP_STATE_DIR:
+            rel = _member_rel_parts(member.name, expected_top)
+            if rel[:2] == APP_STATE_DIR or any(
+                _touches(state_entries, parts, is_symlink) for parts, is_symlink in reached
+            ):
                 log("WARNING", f"Skipped termux-sync's own state during restore: {member.name!r}")
+                notify(index, total)
+                continue
+
+            if _autorun_match(autorun_key, rel) is None and any(
+                _touches(autorun_entries, parts, is_symlink) for parts, is_symlink in reached
+            ):
+                log("WARNING", f"Skipped a link that reaches an auto-run path: {member.name!r}")
+                notify(index, total)
                 continue
 
             try:

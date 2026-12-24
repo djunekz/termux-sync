@@ -65,6 +65,7 @@ To limit what a backup written by someone else can do, restore:
 - extracts only the `home` and `usr_etc` archives and refuses any other key in the manifest;
 - never uses the `source` field of the manifest to choose a destination;
 - skips archive entries that use absolute paths, `..`, or links that point outside the destination;
+- checks where each entry really lands, so a link cannot be used to reach an auto-running file or `~/.config/termux-sync` under another name;
 - never replaces `~/.config/termux-sync`, where the configuration and token live;
 - lists the files that run automatically (shell startup files, `~/.ssh/authorized_keys`, `~/.ssh/config`, `~/.termux/boot`, `$PREFIX/etc/apt`, `$PREFIX/etc/profile` and `$PREFIX/etc/profile.d`) and asks before replacing them. The prompt defaults to No, and declining cancels the restore before anything is extracted.
 

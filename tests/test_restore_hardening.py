@@ -4,6 +4,8 @@ import json
 import tarfile
 from pathlib import Path
 
+import pytest
+
 import termux_sync as ts
 
 
@@ -182,3 +184,66 @@ def test_autorun_prompt_does_not_print_control_characters(
     assert "\x1b]0;pwned" not in out
     assert "\x07" not in out
     assert "\u202e" not in out
+
+
+def extract_members(tmp_path, monkeypatch, members):
+    home = tmp_path / "files" / "home"
+    (home / ".config" / "termux-sync").mkdir(parents=True)
+    (tmp_path / "files" / "usr" / "bin").mkdir(parents=True)
+    (tmp_path / "files" / "usr" / "bin" / "pkg").write_text("PKG")
+    (home / ".config" / "termux-sync" / "config.json").write_text("TOKEN")
+    (home / ".bashrc").write_text("ORIG")
+    monkeypatch.setattr(ts, "BACKUP_ITEMS", [("home", "Home", str(home))])
+    archive = tmp_path / "home.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        for name, kind, value in members:
+            info = tarfile.TarInfo(name)
+            if kind == tarfile.REGTYPE:
+                info.size = len(value)
+                tf.addfile(info, io.BytesIO(value.encode()))
+            else:
+                info.type = kind
+                info.linkname = value
+                tf.addfile(info)
+    with ts.Progress(disable=True) as progress:
+        ts.extract_archive(archive, home.parent, "home", progress, expected_top="home")
+    return home
+
+
+@pytest.mark.parametrize("members", [
+    [("home/x", tarfile.SYMTYPE, "."), ("home/x/.bashrc", tarfile.REGTYPE, "EVIL")],
+    [("home/h", tarfile.LNKTYPE, "home/.bashrc"), ("home/h", tarfile.REGTYPE, "EVIL")],
+    [("home/.termux", tarfile.SYMTYPE, "t"), ("home/t/boot/s.sh", tarfile.REGTYPE, "EVIL")],
+    [("home/c", tarfile.SYMTYPE, ".config/termux-sync"), ("home/c/config.json", tarfile.REGTYPE, "EVIL")],
+    [("home/n", tarfile.LNKTYPE, "home/.config/termux-sync/config.json")],
+    [
+        ("home/sub/deep/k", tarfile.REGTYPE, ""),
+        ("home/a", tarfile.SYMTYPE, "sub/deep"),
+        ("home/h", tarfile.LNKTYPE, "home/a/../../usr/bin/pkg"),
+        ("home/h", tarfile.REGTYPE, "EVIL"),
+    ],
+    [
+        ("home/out", tarfile.REGTYPE, ""),
+        ("home/d/e/s", tarfile.SYMTYPE, "../../out"),
+        ("home/h", tarfile.LNKTYPE, "home/d/e/s"),
+    ],
+])
+def test_links_cannot_reach_protected_paths(tmp_path, monkeypatch, members):
+    home = extract_members(tmp_path, monkeypatch, members)
+    assert (home / ".bashrc").read_text() == "ORIG"
+    assert (home / ".config" / "termux-sync" / "config.json").read_text() == "TOKEN"
+    assert (home.parent / "usr" / "bin" / "pkg").read_text() == "PKG"
+    assert not (home / ".termux").is_symlink()
+    assert not (home / "n").exists()
+    assert not ((home / "h").is_symlink())
+
+
+def test_ordinary_links_are_still_restored(tmp_path, monkeypatch):
+    home = extract_members(tmp_path, monkeypatch, [
+        ("home/notes.txt", tarfile.REGTYPE, "hello"),
+        ("home/soft", tarfile.SYMTYPE, "notes.txt"),
+        ("home/hard", tarfile.LNKTYPE, "home/notes.txt"),
+    ])
+    assert (home / "soft").is_symlink()
+    assert (home / "soft").read_text() == "hello"
+    assert (home / "hard").samefile(home / "notes.txt")
